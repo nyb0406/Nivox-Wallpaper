@@ -80,10 +80,11 @@ impl Audio {
     }
 
     pub fn set_paused(&self, is_paused: bool) {
-        if self.paused.swap(is_paused, Ordering::Release) != is_paused && is_paused {
-            if let Ok(mut value) = self.levels.0.lock() {
-                *value = [0.0; 4];
-            }
+        if self.paused.swap(is_paused, Ordering::Release) != is_paused
+            && is_paused
+            && let Ok(mut value) = self.levels.0.lock()
+        {
+            *value = [0.0; 4];
         }
     }
 
@@ -257,16 +258,16 @@ fn decode_mono_sample(frame: &[u8], channels: usize, is_float: bool, bits: u16) 
     let mut sum = 0.0f32;
     let mut count = 0usize;
     if is_float && bits == 32 {
-        for ch in frame.chunks_exact(4).take(channels) {
-            let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+        for ch in frame.as_chunks::<4>().0.iter().take(channels) {
+            let v = f32::from_le_bytes(*ch);
             if v.is_finite() {
                 sum += v;
             }
             count += 1;
         }
     } else if bits == 16 {
-        for ch in frame.chunks_exact(2).take(channels) {
-            sum += f32::from(i16::from_le_bytes([ch[0], ch[1]])) / 32768.0;
+        for ch in frame.as_chunks::<2>().0.iter().take(channels) {
+            sum += f32::from(i16::from_le_bytes(*ch)) / 32768.0;
             count += 1;
         }
     }

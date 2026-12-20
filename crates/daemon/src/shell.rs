@@ -328,7 +328,7 @@ fn request_desktop_msg(wparam: usize, lparam: isize) {
                 && SystemParametersInfoW(
                     SPI_SETCLIENTAREAANIMATION,
                     0,
-                    Some(1usize as *mut _),
+                    Some(std::ptr::dangling_mut()),
                     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
                 )
                 .is_ok();

@@ -53,8 +53,8 @@ impl CursorPreview {
         if !hovered && settings.effect != CursorEffectKind::None {
             self.phase = (self.phase + dt * 1.7) % std::f32::consts::TAU;
             let cx = (Self::WIDTH as f32) * 0.5 + (Self::WIDTH as f32 * 0.30) * self.phase.cos();
-            let cy =
-                (Self::HEIGHT as f32) * 0.5 + (Self::HEIGHT as f32 * 0.24) * (self.phase * 2.0).sin();
+            let cy = (Self::HEIGHT as f32) * 0.5
+                + (Self::HEIGHT as f32 * 0.24) * (self.phase * 2.0).sin();
             self.engine.on_pointer_move(cx, cy, settings);
         }
 
@@ -62,12 +62,24 @@ impl CursorPreview {
 
         self.canvas.clear(0xFF1B_1927);
         for gx in (24..Self::WIDTH).step_by(34) {
-            self.canvas
-                .draw_line(gx as f32, 0.0, gx as f32, Self::HEIGHT as f32, 0x35314B, 0.45);
+            self.canvas.draw_line(
+                gx as f32,
+                0.0,
+                gx as f32,
+                Self::HEIGHT as f32,
+                0x35314B,
+                0.45,
+            );
         }
         for gy in (24..Self::HEIGHT).step_by(34) {
-            self.canvas
-                .draw_line(0.0, gy as f32, Self::WIDTH as f32, gy as f32, 0x35314B, 0.45);
+            self.canvas.draw_line(
+                0.0,
+                gy as f32,
+                Self::WIDTH as f32,
+                gy as f32,
+                0x35314B,
+                0.45,
+            );
         }
         self.engine.render(&mut self.canvas, settings, 0.0, 0.0);
 

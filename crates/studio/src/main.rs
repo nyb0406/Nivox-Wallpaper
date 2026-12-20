@@ -214,10 +214,9 @@ fn select_best_adapter(
         };
         hardware_bonus + backend_bonus
     };
-    pool.into_iter()
-        .max_by_key(score)
-        .cloned()
-        .ok_or_else(|| "No compatible graphics adapter found for Nivox Wallpaper Studio".to_string())
+    pool.into_iter().max_by_key(score).cloned().ok_or_else(|| {
+        "No compatible graphics adapter found for Nivox Wallpaper Studio".to_string()
+    })
 }
 
 fn launch() -> eframe::Result {
@@ -239,7 +238,9 @@ fn launch() -> eframe::Result {
         Err(error) => {
             let message = format!("Could not initialize Studio singleton lock: {error}");
             append_log("studio.log", "ERROR", &message);
-            show_fatal_error(&format!("Nivox Wallpaper Studio could not start.\n\n{message}"));
+            show_fatal_error(&format!(
+                "Nivox Wallpaper Studio could not start.\n\n{message}"
+            ));
             return Ok(());
         }
     };
@@ -970,10 +971,13 @@ impl Studio {
                 pos2(0.5, 0.5),
                 vec2(factor.min(1.0), factor.recip().min(1.0)),
             );
-            Image::from_bytes(format!("bytes://nivox-preview-{}.png", item.id), bytes.clone())
-                .uv(uv)
-                .corner_radius(radius)
-                .paint_at(ui, r);
+            Image::from_bytes(
+                format!("bytes://nivox-preview-{}.png", item.id),
+                bytes.clone(),
+            )
+            .uv(uv)
+            .corner_radius(radius)
+            .paint_at(ui, r);
         } else {
             icon(
                 ui,
@@ -1135,8 +1139,11 @@ impl eframe::App for Studio {
                 UpdateEvent::UpToDate { manual } => {
                     self.update_state = UpdateState::UpToDate;
                     if manual {
-                        self.notice =
-                            Some(("Nivox Wallpaper is up to date.".into(), false, Instant::now()));
+                        self.notice = Some((
+                            "Nivox Wallpaper is up to date.".into(),
+                            false,
+                            Instant::now(),
+                        ));
                     }
                 }
                 UpdateEvent::PortableAvailable { version } => {

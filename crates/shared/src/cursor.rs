@@ -50,16 +50,24 @@ impl CursorEffectKind {
     pub fn description(self) -> &'static str {
         match self {
             Self::None => "Overlay hidden and mouse tracking stopped (near-zero CPU/GPU).",
-            Self::GlowTrail => "Silky Catmull-Rom tapered ribbon with dual-layer glow following cursor velocity.",
+            Self::GlowTrail => {
+                "Silky Catmull-Rom tapered ribbon with dual-layer glow following cursor velocity."
+            }
             Self::StardustSparkles => "Twinkling particle burst trailing cursor movement.",
             Self::RippleRings => "Concentric expanding translucent rings on movement and clicks.",
             Self::PulseHalo => "Soft glowing aura anchored to the cursor that expands on click.",
             Self::FloatingOrbs => "Glowing embers drifting upward and fading from the cursor path.",
             Self::MiniConstellation => "Drifting dots near the cursor connected by faint lines.",
-            Self::MagneticOrbit => "Glowing satellites orbiting the cursor with velocity-stretched arcs.",
-            Self::ElectricArc => "Crisp minimal neon micro-bolts crackling along movement and clicks.",
+            Self::MagneticOrbit => {
+                "Glowing satellites orbiting the cursor with velocity-stretched arcs."
+            }
+            Self::ElectricArc => {
+                "Crisp minimal neon micro-bolts crackling along movement and clicks."
+            }
             Self::PetalDrift => "Soft rotating diamond petals drifting gently off the cursor path.",
-            Self::AuroraMist => "Ultra-soft dual-tint nebula puffs blooming gently behind the cursor.",
+            Self::AuroraMist => {
+                "Ultra-soft dual-tint nebula puffs blooming gently behind the cursor."
+            }
         }
     }
 }

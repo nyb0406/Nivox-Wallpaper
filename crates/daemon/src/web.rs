@@ -25,9 +25,9 @@ use windows::{
         UI::{
             Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON},
             WindowsAndMessaging::{
-                GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
-                MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW,
-                QS_ALLINPUT, TranslateMessage, DispatchMessageW, MSG, WindowFromPoint,
+                DispatchMessageW, GA_ROOT, GetAncestor, GetClassNameW, GetCursorPos,
+                GetForegroundWindow, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
+                PM_REMOVE, PeekMessageW, QS_ALLINPUT, TranslateMessage, WindowFromPoint,
             },
         },
     },
@@ -75,8 +75,7 @@ impl DesktopWeb {
             .context("Web wallpaper filename must be valid UTF-8")?;
 
         let user_data = config_dir()?.join("webview2");
-        std::fs::create_dir_all(&user_data)
-            .context("Create WebView2 user data directory")?;
+        std::fs::create_dir_all(&user_data).context("Create WebView2 user data directory")?;
 
         // SAFETY: Ensure this daemon UI thread is in STA (never uninitialized/flipped on drop).
         let co_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -111,12 +110,11 @@ impl DesktopWeb {
     ) -> Result<Self> {
         let user_data_wide = to_wide(user_data.as_os_str());
         let (env_tx, env_rx) = mpsc::channel();
-        let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
-            move |hr, env| {
+        let env_handler =
+            CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, env| {
                 let _ = env_tx.send(hr.map(|()| env));
                 Ok(())
-            },
-        ));
+            }));
         // SAFETY: Valid wide path and COM callback handler.
         unsafe {
             CreateCoreWebView2EnvironmentWithOptions(
@@ -134,12 +132,11 @@ impl DesktopWeb {
             .context("Empty WebView2 environment")?;
 
         let (ctrl_tx, ctrl_rx) = mpsc::channel();
-        let ctrl_handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
-            move |hr, ctrl| {
+        let ctrl_handler =
+            CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, ctrl| {
                 let _ = ctrl_tx.send(hr.map(|()| ctrl));
                 Ok(())
-            },
-        ));
+            }));
         // SAFETY: `hwnd` is an existing child window owned by this daemon thread.
         unsafe { environment.CreateCoreWebView2Controller(hwnd, &ctrl_handler) }
             .context("Create WebView2 controller")?;
@@ -198,7 +195,9 @@ impl DesktopWeb {
             }
             .context("Map virtual host to local wallpaper directory")?;
         } else {
-            bail!("WebView2 Runtime is too old for virtual host isolation (ICoreWebView2_3 missing)");
+            bail!(
+                "WebView2 Runtime is too old for virtual host isolation (ICoreWebView2_3 missing)"
+            );
         }
 
         install_navigation_guards(&webview)?;
@@ -383,7 +382,8 @@ impl DesktopWeb {
 
         let moved = self.last_cursor != Some((pt.x, pt.y));
         // SAFETY: Read-only key state bitmask check.
-        let lbutton_now = (unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } as u16 & 0x8000) != 0;
+        let lbutton_now =
+            (unsafe { GetAsyncKeyState(i32::from(VK_LBUTTON.0)) } as u16 & 0x8000) != 0;
         let lbutton_edge = lbutton_now != self.last_lbutton;
         self.last_lbutton = lbutton_now;
 
@@ -793,6 +793,9 @@ mod tests {
     #[test]
     fn uri_segment_percent_encodes_spaces_and_specials() {
         assert_eq!(encode_uri_segment("index.html"), "index.html");
-        assert_eq!(encode_uri_segment("sleepy cat #1.html"), "sleepy%20cat%20%231.html");
+        assert_eq!(
+            encode_uri_segment("sleepy cat #1.html"),
+            "sleepy%20cat%20%231.html"
+        );
     }
 }

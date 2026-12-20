@@ -40,7 +40,8 @@ const EVENT_LOADED_DATA: u32 = 1 << 0;
 const EVENT_CAN_PLAY: u32 = 1 << 1;
 const EVENT_FIRST_FRAME_READY: u32 = 1 << 2;
 
-static MF_STARTED: std::sync::OnceLock<std::result::Result<(), String>> = std::sync::OnceLock::new();
+static MF_STARTED: std::sync::OnceLock<std::result::Result<(), String>> =
+    std::sync::OnceLock::new();
 
 pub struct MediaRuntime {
     com_initialized: bool,
@@ -1095,8 +1096,10 @@ pub fn thumbnail(path: &Path, output: &Path) -> Result<(u32, u32, Option<f32>)> 
                 .zip(pixels.chunks_exact_mut(row_bytes))
             {
                 for (bgra, rgba) in src_row[..row_bytes]
-                    .chunks_exact(4)
-                    .zip(dst_row.chunks_exact_mut(4))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
                 {
                     rgba[0] = bgra[2];
                     rgba[1] = bgra[1];

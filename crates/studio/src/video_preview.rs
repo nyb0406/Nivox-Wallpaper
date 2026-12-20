@@ -251,9 +251,8 @@ impl MediaRuntime {
                 hr.ok().context("Initialize preview COM")?;
                 true
             };
-            let mf = STUDIO_MF_STARTED.get_or_init(|| {
-                MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| format!("{e}"))
-            });
+            let mf = STUDIO_MF_STARTED
+                .get_or_init(|| MFStartup(MF_VERSION, MFSTARTUP_FULL).map_err(|e| format!("{e}")));
             if let Err(error) = mf {
                 if com_initialized {
                     CoUninitialize();
@@ -584,8 +583,10 @@ fn read_staging(source: &Source, staging: &ID3D11Texture2D, rgba: &mut Vec<u8>) 
             .zip(rgba.chunks_exact_mut(row_bytes))
         {
             for (bgra, out) in src_row[..row_bytes]
-                .chunks_exact(4)
-                .zip(dst_row.chunks_exact_mut(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
             {
                 out[0] = bgra[2];
                 out[1] = bgra[1];

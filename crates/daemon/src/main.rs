@@ -207,11 +207,7 @@ fn run() -> Result<()> {
         tx,
     };
     let mut tray_cursor_on = config.cursor.effect != nivox_shared::CursorEffectKind::None;
-    let tray = Tray::new(
-        endpoint.clone(),
-        !config.library.is_empty(),
-        tray_cursor_on,
-    )?;
+    let tray = Tray::new(endpoint.clone(), !config.library.is_empty(), tray_cursor_on)?;
     let proxy_endpoint = endpoint.clone();
     let startup_endpoint = endpoint.clone();
     let seed_endpoint = endpoint.clone();
@@ -327,9 +323,9 @@ fn run() -> Result<()> {
                             .run_command(Command::Pause(!daemon.config.paused))
                             .map(|_| ()),
                         TrayAction::Next => daemon.run_command(Command::Next).map(|_| ()),
-                        TrayAction::ToggleCursor => daemon
-                            .run_command(Command::ToggleCursorEffects)
-                            .map(|_| ()),
+                        TrayAction::ToggleCursor => {
+                            daemon.run_command(Command::ToggleCursorEffects).map(|_| ())
+                        }
                         TrayAction::Exit => {
                             running = false;
                             Ok(())
@@ -697,14 +693,15 @@ impl Daemon {
             return;
         }
         let now = Instant::now();
-        let occluded = if now.duration_since(self.last_rotation_occ_check) >= Duration::from_millis(500)
-        {
-            self.last_rotation_occ_check = now;
-            self.engine.as_ref().is_some_and(Engine::all_occluded)
-        } else {
-            self.rotation_held && self.engine.as_ref().is_some_and(Engine::all_occluded)
-        };
-        let held = self.config.paused || self.governor.fullscreen || self.governor.battery || occluded;
+        let occluded =
+            if now.duration_since(self.last_rotation_occ_check) >= Duration::from_millis(500) {
+                self.last_rotation_occ_check = now;
+                self.engine.as_ref().is_some_and(Engine::all_occluded)
+            } else {
+                self.rotation_held && self.engine.as_ref().is_some_and(Engine::all_occluded)
+            };
+        let held =
+            self.config.paused || self.governor.fullscreen || self.governor.battery || occluded;
         if held {
             self.rotation_held = true;
             return;
@@ -1377,7 +1374,11 @@ impl Daemon {
             // Shut down WebView2 cleanly before constructing a new desktop layer/COM media engine.
             self.engine.take();
         }
-        if rebuild && !config.paused && config.has_selection(&self.display_list) && self.config_needs_media(&config) {
+        if rebuild
+            && !config.paused
+            && config.has_selection(&self.display_list)
+            && self.config_needs_media(&config)
+        {
             self.ensure_media();
         }
         let mut replacement_jobs = Vec::new();
@@ -1628,10 +1629,7 @@ fn seed_example_items(existing_paths: &HashSet<String>) -> Option<(Vec<Wallpaper
             || Kind::from_path(&candidate).is_ok_and(Kind::web);
         let (kind, canonical_key) = if is_web_candidate {
             match resolve_lively_source(&candidate) {
-                Ok(meta) => (
-                    Kind::Web,
-                    meta.entry.to_string_lossy().to_ascii_lowercase(),
-                ),
+                Ok(meta) => (Kind::Web, meta.entry.to_string_lossy().to_ascii_lowercase()),
                 Err(error) => {
                     log_error(&format!(
                         "Skip invalid web wallpaper {}: {error:#}",
@@ -1770,7 +1768,9 @@ fn prepare_item_metadata(
         .into_iter()
         .find(|d| d.primary)
         .or_else(|| displays().into_iter().next())
-        .map_or((1920, 1080), |d| (d.width.clamp(1, 1920), d.height.clamp(1, 1080)));
+        .map_or((1920, 1080), |d| {
+            (d.width.clamp(1, 1920), d.height.clamp(1, 1080))
+        });
     let item = Wallpaper {
         id,
         title,

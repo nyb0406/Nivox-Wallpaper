@@ -137,12 +137,14 @@ pub fn read_hlsl(path: &Path) -> Result<String> {
 
 /// Parse and validate a raw little-endian SPIR-V byte slice.
 fn parse_spirv_bytes(bytes: &[u8]) -> Option<Vec<u32>> {
-    if bytes.len() < 20 || bytes.len() % 4 != 0 {
+    if bytes.len() < 20 || !bytes.len().is_multiple_of(4) {
         return None;
     }
     let words: Vec<u32> = bytes
-        .chunks_exact(4)
-        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
         .collect();
     (words.first().copied() == Some(SPIRV_MAGIC)).then_some(words)
 }

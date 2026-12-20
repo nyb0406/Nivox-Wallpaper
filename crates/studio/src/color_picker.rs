@@ -82,7 +82,10 @@ pub fn draw_eyedropper_overlay(ctx: &egui::Context, session: &Option<EyedropperS
                     Stroke::new(1.0, Color32::from_rgb(176, 128, 255)),
                     StrokeKind::Inside,
                 );
-                let swatch = Rect::from_min_size(pos2(pill.left() + 5.0, pill.top() + 5.0), vec2(16.0, 16.0));
+                let swatch = Rect::from_min_size(
+                    pos2(pill.left() + 5.0, pill.top() + 5.0),
+                    vec2(16.0, 16.0),
+                );
                 ui.painter().rect(
                     swatch,
                     3,
@@ -152,7 +155,9 @@ pub fn show_color_picker(
     let swatch_color = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
     let mut trigger_resp: Option<egui::Response> = None;
     let mut eye_clicked = false;
-    let is_dropping = eyedropper.as_ref().is_some_and(|e| e.target_id == picker_id);
+    let is_dropping = eyedropper
+        .as_ref()
+        .is_some_and(|e| e.target_id == picker_id);
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -269,7 +274,8 @@ pub fn show_color_picker(
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
                 let spec_size = vec2(204.0, 188.0);
-                let (spec_rect, spec_resp) = ui.allocate_exact_size(spec_size, Sense::click_and_drag());
+                let (spec_rect, spec_resp) =
+                    ui.allocate_exact_size(spec_size, Sense::click_and_drag());
                 paint_spectrum_square(ui.painter(), spec_rect);
                 if (spec_resp.dragged() || spec_resp.clicked())
                     && let Some(pointer) = spec_resp.interact_pointer_pos()
@@ -284,8 +290,10 @@ pub fn show_color_picker(
                     local_committed = true;
                 }
                 // Selector handle on spectrum square.
-                let hx = spec_rect.left() + (state.hsv[0] / 360.0).clamp(0.0, 1.0) * spec_rect.width();
-                let hy = spec_rect.top() + (1.0 - state.hsv[1].clamp(0.0, 1.0)) * spec_rect.height();
+                let hx =
+                    spec_rect.left() + (state.hsv[0] / 360.0).clamp(0.0, 1.0) * spec_rect.width();
+                let hy =
+                    spec_rect.top() + (1.0 - state.hsv[1].clamp(0.0, 1.0)) * spec_rect.height();
                 let handle_pos = pos2(hx, hy);
                 let sample_col = Color32::from_rgb(
                     hsv_to_rgb([state.hsv[0], state.hsv[1], 1.0])[0],
@@ -295,8 +303,11 @@ pub fn show_color_picker(
                 ui.painter().circle_filled(handle_pos, 7.0, sample_col);
                 ui.painter()
                     .circle_stroke(handle_pos, 7.0, Stroke::new(2.0, Color32::WHITE));
-                ui.painter()
-                    .circle_stroke(handle_pos, 8.2, Stroke::new(1.0, Color32::from_black_alpha(180)));
+                ui.painter().circle_stroke(
+                    handle_pos,
+                    8.2,
+                    Stroke::new(1.0, Color32::from_black_alpha(180)),
+                );
 
                 // Right vertical preview bar.
                 let bar_rect = ui.allocate_exact_size(vec2(38.0, 188.0), Sense::hover()).0;
@@ -313,7 +324,8 @@ pub fn show_color_picker(
             ui.add_space(10.0);
 
             // 2. Horizontal Value / Brightness Slider (#000000 -> pure hue/sat).
-            let (val_rect, val_resp) = ui.allocate_exact_size(vec2(252.0, 16.0), Sense::click_and_drag());
+            let (val_rect, val_resp) =
+                ui.allocate_exact_size(vec2(252.0, 16.0), Sense::click_and_drag());
             let max_val_rgb = hsv_to_rgb([state.hsv[0], state.hsv[1], 1.0]);
             paint_value_slider(ui.painter(), val_rect, max_val_rgb);
             if (val_resp.dragged() || val_resp.clicked())
@@ -335,8 +347,11 @@ pub fn show_color_picker(
             );
             ui.painter()
                 .circle_stroke(v_center, 8.0, Stroke::new(2.0, Color32::WHITE));
-            ui.painter()
-                .circle_stroke(v_center, 9.0, Stroke::new(1.0, Color32::from_black_alpha(180)));
+            ui.painter().circle_stroke(
+                v_center,
+                9.0,
+                Stroke::new(1.0, Color32::from_black_alpha(180)),
+            );
 
             ui.add_space(10.0);
 

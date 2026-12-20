@@ -121,7 +121,7 @@ impl Gpu {
             Features::empty()
         };
         let memory_hints = MemoryHints::Manual {
-            suballocated_device_memory_block_size: 1 * 1024 * 1024..4 * 1024 * 1024,
+            suballocated_device_memory_block_size: 1024 * 1024..4 * 1024 * 1024,
         };
         let (device, queue) = pollster::block_on(adapter.request_device(&DeviceDescriptor {
             required_features,

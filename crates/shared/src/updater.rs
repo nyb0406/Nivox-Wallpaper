@@ -361,7 +361,7 @@ pub fn download_and_verify(
         })?;
         file.sync_all()?;
         drop(file);
-        if written < MIN_INSTALLER_BYTES || written > MAX_INSTALLER_BYTES {
+        if !(MIN_INSTALLER_BYTES..=MAX_INSTALLER_BYTES).contains(&written) {
             bail!("Downloaded installer size ({written} bytes) is out of bounds");
         }
         verify_pe_and_sha256(&part_path, &info.expected_sha256)?;
@@ -750,9 +750,7 @@ mod tests {
         assert!(is_trusted_github_url(
             "https://objects.githubusercontent.com/some/asset"
         ));
-        assert!(!is_trusted_github_url(
-            "http://github.com/owner/nivox"
-        ));
+        assert!(!is_trusted_github_url("http://github.com/owner/nivox"));
         assert!(!is_trusted_github_url(
             "https://evil.com/Nivox-Wallpaper-Setup.exe"
         ));
@@ -775,7 +773,7 @@ mod tests {
 
     #[test]
     fn release_candidate_parsing_and_sha256_mismatch_rejection() {
-        assert!(UPDATER_ENABLED);
+        const { assert!(UPDATER_ENABLED) };
         assert_eq!(
             GITHUB_LATEST_PATH,
             "/repos/nyb0406/Nivox-Wallpaper/releases/latest"

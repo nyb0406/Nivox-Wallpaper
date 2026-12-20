@@ -243,9 +243,12 @@ pub fn resolve_lively_source(path: &Path) -> Result<LivelyMeta> {
         }
         let rel_path = Path::new(trimmed);
         if rel_path.is_absolute()
-            || rel_path
-                .components()
-                .any(|c| matches!(c, Component::ParentDir | Component::Prefix(_) | Component::RootDir))
+            || rel_path.components().any(|c| {
+                matches!(
+                    c,
+                    Component::ParentDir | Component::Prefix(_) | Component::RootDir
+                )
+            })
         {
             return None;
         }
@@ -293,7 +296,13 @@ pub fn resolve_lively_source(path: &Path) -> Result<LivelyMeta> {
     }
     let entry = entry.context("Web wallpaper needs a local index.html or LivelyInfo.json entry")?;
     if thumbnail.is_none() {
-        for fallback in ["thumbnail.jpg", "thumbnail.png", "preview.gif", "banner.jpg", "banner.png"] {
+        for fallback in [
+            "thumbnail.jpg",
+            "thumbnail.png",
+            "preview.gif",
+            "banner.jpg",
+            "banner.png",
+        ] {
             if let Some(found) = resolve_child(fallback, 16 * 1024 * 1024) {
                 thumbnail = Some(found);
                 break;
@@ -357,7 +366,9 @@ pub fn is_valid_web_property_value(val: &serde_json::Value) -> bool {
 fn read_ordered_lively_entries(entry_path: &Path) -> Vec<(String, serde_json::Value)> {
     struct OrderedMap(Vec<(String, serde_json::Value)>);
     impl<'de> serde::Deserialize<'de> for OrderedMap {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        fn deserialize<D: serde::Deserializer<'de>>(
+            deserializer: D,
+        ) -> std::result::Result<Self, D::Error> {
             struct MapVisitor;
             impl<'de> serde::de::Visitor<'de> for MapVisitor {
                 type Value = OrderedMap;
@@ -483,7 +494,10 @@ pub fn read_lively_property_schema(entry_path: &Path) -> Vec<LivelyPropertySchem
                 serde_json::json!(idx)
             }
             LivelyControlKind::Color => {
-                let rgb = val.as_str().and_then(parse_hex_rgb).unwrap_or([255, 255, 255]);
+                let rgb = val
+                    .as_str()
+                    .and_then(parse_hex_rgb)
+                    .unwrap_or([255, 255, 255]);
                 serde_json::json!(format_hex_rgb(rgb))
             }
             LivelyControlKind::Textbox => {
@@ -716,10 +730,7 @@ impl Config {
         let current_id = if !self.current.is_empty() {
             self.current.as_str()
         } else {
-            self.assignments
-                .values()
-                .next()
-                .map_or("", String::as_str)
+            self.assignments.values().next().map_or("", String::as_str)
         };
         if self.rotation.shuffle {
             let candidates: Vec<&Wallpaper> = pool
@@ -934,10 +945,7 @@ pub fn config_dir() -> Result<PathBuf> {
         );
         return Ok(path.into());
     }
-    Ok(
-        PathBuf::from(std::env::var_os("APPDATA").context("APPDATA is unavailable")?)
-            .join("Nivox"),
-    )
+    Ok(PathBuf::from(std::env::var_os("APPDATA").context("APPDATA is unavailable")?).join("Nivox"))
 }
 
 pub fn config_path() -> Result<PathBuf> {
@@ -1121,63 +1129,6 @@ fn windows_version_summary() -> String {
         ),
         None => format!("{product_name} ({build_str}, {})", std::env::consts::ARCH),
     }
-}
-
-pub(crate) fn windows_os_telemetry() -> (String, String) {
-    let subkey: Vec<u16> = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\0"
-        .encode_utf16()
-        .collect();
-    let display_ver = read_windows_reg_string(
-        &subkey,
-        &"DisplayVersion\0".encode_utf16().collect::<Vec<_>>(),
-    );
-    let build = read_windows_reg_string(
-        &subkey,
-        &"CurrentBuildNumber\0".encode_utf16().collect::<Vec<_>>(),
-    )
-    .or_else(|| {
-        read_windows_reg_string(
-            &subkey,
-            &"CurrentBuild\0".encode_utf16().collect::<Vec<_>>(),
-        )
-    });
-    let ubr = read_windows_reg_dword(&subkey, &"UBR\0".encode_utf16().collect::<Vec<_>>());
-    let build_num = build
-        .as_deref()
-        .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(0);
-    let family = if build_num >= 22_000 {
-        match display_ver {
-            Some(ref ver) => format!("Windows 11 {ver}"),
-            None => "Windows 11".to_owned(),
-        }
-    } else if build_num >= 10_240 {
-        match display_ver {
-            Some(ref ver) => format!("Windows 10 {ver}"),
-            None => "Windows 10".to_owned(),
-        }
-    } else {
-        "Windows".to_owned()
-    };
-    let os_build = match (build, ubr) {
-        (Some(b), Some(u)) => format!("{b}.{u}"),
-        (Some(b), None) => b,
-        _ => "unknown".to_owned(),
-    };
-    let family: String = family.trim().chars().take(32).collect();
-    let os_build: String = os_build.trim().chars().take(48).collect();
-    (
-        if family.is_empty() {
-            "Windows".to_owned()
-        } else {
-            family
-        },
-        if os_build.is_empty() {
-            "unknown".to_owned()
-        } else {
-            os_build
-        },
-    )
 }
 
 fn tail_log_lines(path: &Path, limit: usize) -> Vec<String> {
@@ -1493,9 +1444,15 @@ pub struct Snapshot {
 #[derive(Debug, Deserialize, Serialize)]
 pub enum Command {
     Status,
-    Apply { id: String, display: String },
+    Apply {
+        id: String,
+        display: String,
+    },
     Import(Vec<PathBuf>),
-    Rename { id: String, title: String },
+    Rename {
+        id: String,
+        title: String,
+    },
     Favorite(String),
     Remove(String),
     Pause(bool),
@@ -1696,8 +1653,7 @@ mod tests {
         assert!(!parsed.auto_update);
         assert!(parsed.diagnostics_prompt_shown);
 
-        let partial: Config =
-            serde_json::from_str(r#"{"paused": true, "volume": 42}"#).unwrap();
+        let partial: Config = serde_json::from_str(r#"{"paused": true, "volume": 42}"#).unwrap();
         assert!(partial.paused);
         assert_eq!(partial.volume, 42);
         assert!(!partial.auto_update);
@@ -1719,7 +1675,7 @@ mod tests {
 
         let spv = dir.path().join("example.spv");
         // Too short (< 20 bytes)
-        fs::write(&spv, &0x0723_0203u32.to_le_bytes()).unwrap();
+        fs::write(&spv, 0x0723_0203u32.to_le_bytes()).unwrap();
         assert!(shaders::find_precompiled_spirv(&hlsl).is_none());
 
         // Wrong magic
@@ -1796,14 +1752,24 @@ mod tests {
 
         let meta = resolve_lively_source(dir.path()).unwrap();
         assert_eq!(meta.title.as_deref(), Some("Sleepy Cat"));
-        assert_eq!(meta.entry.file_name().and_then(|n| n.to_str()), Some("index.html"));
         assert_eq!(
-            meta.thumbnail.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str()),
+            meta.entry.file_name().and_then(|n| n.to_str()),
+            Some("index.html")
+        );
+        assert_eq!(
+            meta.thumbnail
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
             Some("thumbnail.jpg")
         );
         let props = read_lively_property_defaults(&meta.entry);
         assert_eq!(props.len(), 2);
-        assert!(props.iter().any(|(k, v)| k == "petting" && v == &serde_json::Value::Bool(true)));
+        assert!(
+            props
+                .iter()
+                .any(|(k, v)| k == "petting" && v == &serde_json::Value::Bool(true))
+        );
 
         let schema = read_lively_property_schema(&meta.entry);
         assert_eq!(schema.len(), 3);
@@ -1856,7 +1822,11 @@ mod tests {
         assert_eq!(cfg.next_rotation_id(42), None);
 
         // Sequential across 3 items
-        cfg.library = vec![make_item("a", true), make_item("b", false), make_item("c", true)];
+        cfg.library = vec![
+            make_item("a", true),
+            make_item("b", false),
+            make_item("c", true),
+        ];
         assert_eq!(cfg.next_rotation_id(0).as_deref(), Some("b"));
         cfg.current = "b".into();
         assert_eq!(cfg.next_rotation_id(0).as_deref(), Some("c"));

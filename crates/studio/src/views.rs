@@ -326,8 +326,8 @@ impl Studio {
         let mut custom_hovered = false;
         if item.kind.web() {
             let custom_rect = rect(r.right() - 74.0, meta_y - 1.0, 22.0, 22.0);
-            let custom_resp = button(ui, custom_rect, "", None, Tone::Bare)
-                .on_hover_text("Customise");
+            let custom_resp =
+                button(ui, custom_rect, "", None, Tone::Bare).on_hover_text("Customise");
             draw_sliders_icon(ui.painter(), custom_rect.center(), TEXT);
             custom_hovered = custom_resp.hovered();
             if custom_resp.clicked() {
@@ -453,14 +453,8 @@ impl Studio {
                     self.playback(ui, playback, show_shader_scale, item.kind.web());
                     if item.kind.web() {
                         let customise_rect = rect(stack.left(), playback.bottom() + 8.0, w, 34.0);
-                        let resp = button(
-                            ui,
-                            customise_rect,
-                            "Customise",
-                            None,
-                            Tone::Neutral,
-                        )
-                        .on_hover_text("Customise interactive wallpaper properties");
+                        let resp = button(ui, customise_rect, "Customise", None, Tone::Neutral)
+                            .on_hover_text("Customise interactive wallpaper properties");
                         if resp.clicked() {
                             self.customise_id = Some(item.id.clone());
                         }
@@ -760,11 +754,7 @@ impl Studio {
         group(ui, "Effect & Live Preview", |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Selected Effect:").color(TEXT).strong());
-                ui.label(
-                    RichText::new(cursor.effect.label())
-                        .color(ACCENT)
-                        .strong(),
-                );
+                ui.label(RichText::new(cursor.effect.label()).color(ACCENT).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Reset to Defaults").clicked() {
                         cursor.reset_defaults();
@@ -773,7 +763,11 @@ impl Studio {
                     }
                 });
             });
-            ui.label(RichText::new(cursor.effect.description()).size(12.0).color(MUTED));
+            ui.label(
+                RichText::new(cursor.effect.description())
+                    .size(12.0)
+                    .color(MUTED),
+            );
             ui.add_space(6.0);
 
             // Clean selector grid for None + all 10 procedural effects
@@ -818,11 +812,8 @@ impl Studio {
             if resp.clicked()
                 && let Some(pos) = resp.interact_pointer_pos()
             {
-                self.cursor_preview.on_click(
-                    pos.x - rect.left(),
-                    pos.y - rect.top(),
-                    &cursor,
-                );
+                self.cursor_preview
+                    .on_click(pos.x - rect.left(), pos.y - rect.top(), &cursor);
             }
             let tex_id = self
                 .cursor_preview
@@ -833,16 +824,14 @@ impl Studio {
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
                 Color32::WHITE,
             );
-            ui.painter().rect_stroke(
-                rect,
-                8,
-                Stroke::new(1.0, EDGE),
-                StrokeKind::Inside,
-            );
+            ui.painter()
+                .rect_stroke(rect, 8, Stroke::new(1.0, EDGE), StrokeKind::Inside);
             ui.label(
-                RichText::new("Move or click inside the preview box to test (works over any wallpaper).")
-                    .size(11.5)
-                    .color(MUTED),
+                RichText::new(
+                    "Move or click inside the preview box to test (works over any wallpaper).",
+                )
+                .size(11.5)
+                .color(MUTED),
             );
         });
 
@@ -1144,10 +1133,11 @@ impl Studio {
                                 ui.selectable_value(&mut self.rot_custom_unit, unit, unit.label());
                             }
                         });
-                    let enter_apply =
-                        field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let enter_apply = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     let valid_num = self.rot_custom_value.parse::<u64>().ok();
-                    if (ui.add_enabled(valid_num.is_some(), Button::new("Apply")).clicked()
+                    if (ui
+                        .add_enabled(valid_num.is_some(), Button::new("Apply"))
+                        .clicked()
                         || (enter_apply && valid_num.is_some()))
                         && let Some(raw) = valid_num
                     {
@@ -1158,11 +1148,7 @@ impl Studio {
                         self.sync_rotation_inputs(secs);
                         send_rot = true;
                     }
-                    ui.label(
-                        RichText::new("Min 10s · Max 7d")
-                            .size(11.5)
-                            .color(MUTED),
-                    );
+                    ui.label(RichText::new("Min 10s · Max 7d").size(11.5).color(MUTED));
                 });
                 ui.add_space(4.0);
                 if setting(

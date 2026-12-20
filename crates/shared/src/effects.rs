@@ -653,7 +653,13 @@ impl EffectEngine {
                     if self.bolts.len() < 16 {
                         let angle = self.rng.range(0.0, std::f32::consts::TAU);
                         let len = self.rng.range(24.0, 48.0) * settings.size;
-                        self.spawn_bolt(x, y, x + angle.cos() * len, y + angle.sin() * len, settings);
+                        self.spawn_bolt(
+                            x,
+                            y,
+                            x + angle.cos() * len,
+                            y + angle.sin() * len,
+                            settings,
+                        );
                     }
                 }
             }
@@ -751,7 +757,13 @@ impl EffectEngine {
             && self.idle_time > 0.35
     }
 
-    pub fn render(&self, canvas: &mut Canvas, settings: &CursorSettings, offset_x: f32, offset_y: f32) {
+    pub fn render(
+        &self,
+        canvas: &mut Canvas,
+        settings: &CursorSettings,
+        offset_x: f32,
+        offset_y: f32,
+    ) {
         if settings.effect == CursorEffectKind::None || !self.has_cursor {
             return;
         }
@@ -826,14 +838,32 @@ impl EffectEngine {
                 if head_fade > 0.01 {
                     let hx = self.smooth_x - offset_x;
                     let hy = self.smooth_y - offset_y;
-                    canvas.draw_soft_disc(hx, hy, 22.0 * settings.size, color, alpha * 0.26 * head_fade);
-                    canvas.draw_soft_disc(hx, hy, 10.0 * settings.size, core_color, alpha * 0.85 * head_fade);
+                    canvas.draw_soft_disc(
+                        hx,
+                        hy,
+                        22.0 * settings.size,
+                        color,
+                        alpha * 0.26 * head_fade,
+                    );
+                    canvas.draw_soft_disc(
+                        hx,
+                        hy,
+                        10.0 * settings.size,
+                        core_color,
+                        alpha * 0.85 * head_fade,
+                    );
                 }
             }
             CursorEffectKind::StardustSparkles => {
                 for p in &self.particles {
                     let frac = (p.life / p.max_life).clamp(0.0, 1.0);
-                    canvas.draw_sparkle(p.x - offset_x, p.y - offset_y, p.size, color, alpha * frac);
+                    canvas.draw_sparkle(
+                        p.x - offset_x,
+                        p.y - offset_y,
+                        p.size,
+                        color,
+                        alpha * frac,
+                    );
                 }
             }
             CursorEffectKind::RippleRings => {
@@ -920,7 +950,13 @@ impl EffectEngine {
                             );
                         }
                     }
-                    canvas.draw_soft_disc(a.x - offset_x, a.y - offset_y, a.size, color, alpha * fa);
+                    canvas.draw_soft_disc(
+                        a.x - offset_x,
+                        a.y - offset_y,
+                        a.size,
+                        color,
+                        alpha * fa,
+                    );
                 }
             }
             CursorEffectKind::MagneticOrbit => {
@@ -953,7 +989,13 @@ impl EffectEngine {
                             dot_col,
                             alpha * 0.45 * fade,
                         );
-                        canvas.draw_soft_disc(ox, oy, 5.5 * settings.size, core_color, alpha * 0.9 * fade);
+                        canvas.draw_soft_disc(
+                            ox,
+                            oy,
+                            5.5 * settings.size,
+                            core_color,
+                            alpha * 0.9 * fade,
+                        );
                     }
                 }
             }

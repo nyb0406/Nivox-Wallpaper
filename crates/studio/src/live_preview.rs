@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant, UNIX_EPOCH},
@@ -52,6 +52,8 @@ impl CacheKey {
     }
 }
 
+type CompiledPipelineMsg = (String, Option<(CacheKey, Arc<Pipeline>)>);
+
 pub struct Preview {
     gpu: RenderState,
     selected: String,
@@ -62,7 +64,7 @@ pub struct Preview {
     hovered: bool,
     started: bool,
     worker: Option<JoinHandle<()>>,
-    shader_result: Option<mpsc::Receiver<(String, Option<(CacheKey, Arc<Pipeline>)>)>>,
+    shader_result: Option<mpsc::Receiver<CompiledPipelineMsg>>,
 }
 
 impl Preview {
@@ -97,16 +99,15 @@ impl Preview {
     }
 
     fn insert_cached(&mut self, id: String, key: CacheKey, pipeline: Arc<Pipeline>) {
-        if self.pipeline_cache.len() >= MAX_PIPELINE_CACHE && !self.pipeline_cache.contains_key(&id)
-        {
-            if let Some(oldest_id) = self
+        if self.pipeline_cache.len() >= MAX_PIPELINE_CACHE
+            && !self.pipeline_cache.contains_key(&id)
+            && let Some(oldest_id) = self
                 .pipeline_cache
                 .iter()
                 .min_by_key(|(_, (_, _, used))| *used)
                 .map(|(k, _)| k.clone())
-            {
-                self.pipeline_cache.remove(&oldest_id);
-            }
+        {
+            self.pipeline_cache.remove(&oldest_id);
         }
         self.pipeline_cache
             .insert(id, (key, pipeline, Instant::now()));
@@ -273,7 +274,7 @@ enum PreviewCode {
     Hlsl(String),
 }
 
-fn compile_preview_pipeline(gpu: &RenderState, path: &PathBuf, kind: Kind) -> Option<Pipeline> {
+fn compile_preview_pipeline(gpu: &RenderState, path: &Path, kind: Kind) -> Option<Pipeline> {
     let path = validate_local_file(path, Some(MAX_SHADER_BYTES)).ok()?;
     let allow_passthrough = gpu
         .device
