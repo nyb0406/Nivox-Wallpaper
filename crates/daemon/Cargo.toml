@@ -1,0 +1,47 @@
+[package]
+name = "nivox-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+build = "../winres.rs"
+
+[[bin]]
+name = "nivox-daemon"
+path = "src/main.rs"
+
+[dependencies]
+nivox-shared.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+interprocess = "2.4"
+wgpu.workspace = true
+pollster.workspace = true
+png.workspace = true
+raw-window-handle.workspace = true
+bytemuck = { version = "1", features = ["derive"] }
+tray-icon = "0.24"
+windows-core = "0.61"
+webview2-com = "0.38"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif"] }
+wasapi = "0.28"
+rustfft = "6"
+tempfile = "3"
+windows = { workspace = true, features = [
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm",
+    "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_LibraryLoader",
+    "Win32_System_Com_StructuredStorage", "Win32_System_Performance", "Win32_System_Power", "Win32_System_ProcessStatus",
+    "Win32_System_Variant",
+    "Win32_System_Threading", "Win32_UI_Accessibility", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+
+[build-dependencies]
+winres.workspace = true

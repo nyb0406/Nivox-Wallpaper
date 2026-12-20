@@ -1,0 +1,23 @@
+# Build & release artifacts
+**/target/
+/dist/
+*.exe
+*.zip
+*.pdb
+*.ilk
+*.obj
+*.spv
+
+# Local logs, OS metadata & editor files
+*.log
+*.tmp
+*.bak
+.DS_Store
+Thumbs.db
+/.vs/
+.env
+.env.*
+
+# User wallpapers & local packages (never commit media files)
+wallpapers/*
+!wallpapers/.gitkeep

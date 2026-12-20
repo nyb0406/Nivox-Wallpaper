@@ -1,0 +1,41 @@
+[package]
+name = "nivox-studio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description.workspace = true
+repository.workspace = true
+homepage.workspace = true
+rust-version.workspace = true
+build = "../winres.rs"
+
+[[bin]]
+name = "nivox-studio"
+path = "src/main.rs"
+
+[dependencies]
+nivox-shared.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "system_fonts", "accesskit", "clipboard", "wgpu_no_default_features"] }
+wgpu = { version = "30", default-features = false, features = ["std", "dx12", "vulkan", "gles", "wgsl", "spirv"] }
+bytemuck = "1"
+pollster.workspace = true
+tempfile = "3"
+egui_extras = { version = "0.38", default-features = false, features = ["svg", "image"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = { version = "0.17", default-features = false }
+window-vibrancy = "0.8"
+raw-window-handle.workspace = true
+windows-core = "0.61"
+windows = { workspace = true, features = [
+    "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi", "Win32_Media_MediaFoundation", "Win32_Security",
+    "Win32_System_Com", "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winres.workspace = true

@@ -1,0 +1,34 @@
+[workspace]
+members = ["crates/shared", "crates/daemon", "crates/studio"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.5"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+authors = ["Nayab"]
+description = "Nivox Wallpaper — Lightweight pure-Rust live wallpaper studio for Windows"
+repository = "https://github.com/nyb0406/Nivox-Wallpaper"
+homepage = "https://github.com/nyb0406/Nivox-Wallpaper"
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+nivox-shared = { path = "crates/shared" }
+windows = "0.61"
+wgpu = { version = "31.0.1", default-features = false, features = ["std", "dx12", "vulkan", "gles", "wgsl", "spirv"] }
+pollster = "0.4"
+png = "0.18"
+raw-window-handle = "0.6"
+winres = "0.1"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 2
+strip = true
+
+[profile.dev]
+debug = 0
