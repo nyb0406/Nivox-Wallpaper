@@ -1,16 +1,37 @@
 <div align="center">
 
-<img src="assets/brand/nivox_logo_512.png" width="160" alt="Nivox Wallpaper Logo">
+<img src="assets/brand/nivox_logo_512.png" alt="Nivox Wallpaper" width="110" />
 
-# Nivox Wallpaper
+<h1>Nivox Wallpaper</h1>
 
-**Lightweight pure-Rust live wallpaper studio for Windows**
+<p><strong>Native, lightweight live wallpaper studio for Windows.</strong></p>
 
-[![Release](https://img.shields.io/badge/Download-Latest%20Release-7C3AED)](https://github.com/nyb0406/Nivox-Wallpaper/releases/latest)
-[![Discord](https://img.shields.io/badge/Discord-Join%20Community-5865F2?logo=discord&logoColor=white)](https://discord.gg/QkyzcuVEx)
-[![License: MIT](https://img.shields.io/badge/License-MIT-7C3AED.svg)](LICENSE)
+<p>Play videos, GPU shaders, or interactive HTML/Lively wallpapers right behind your desktop icons with minimal idle CPU, RAM, and GPU overhead.</p>
 
-<img src="assets/screenshots/nivox-studio.png" width="880" alt="Nivox Wallpaper Studio">
+<p>
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-7C3AED?style=for-the-badge&logo=windows11&logoColor=white" alt="Windows 10 / 11 x64" />
+  <img src="https://img.shields.io/badge/Built%20With-Rust-27272A?style=for-the-badge&logo=rust&logoColor=white" alt="Built With Rust" />
+  <a href="https://github.com/nyb0406/Nivox-Wallpaper/releases/latest">
+    <img src="https://img.shields.io/github/v/release/nyb0406/Nivox-Wallpaper?style=for-the-badge&color=8B5CF6&label=Release" alt="Latest Release" />
+  </a>
+  <a href="https://github.com/nyb0406/Nivox-Wallpaper/stargazers">
+    <img src="https://img.shields.io/github/stars/nyb0406/Nivox-Wallpaper?style=for-the-badge&color=6D28D9" alt="GitHub Stars" />
+  </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT-4C1D95?style=for-the-badge" alt="MIT License" />
+  </a>
+</p>
+
+<p>
+  <a href="https://github.com/nyb0406/Nivox-Wallpaper/releases/latest">Download Latest</a> ·
+  <a href="#features">Features</a> ·
+  <a href="https://discord.gg/QkyzcuVEx">Discord</a> ·
+  <a href="https://github.com/nyb0406/Nivox-Wallpaper/issues">Report a Bug</a>
+</p>
+
+<br />
+
+<img src="assets/screenshots/nivox-studio.png" alt="Nivox Wallpaper Studio" width="900" />
 
 </div>
 
@@ -18,49 +39,61 @@
 
 ## Features
 
-- **Pure Rust Windows Engine:** Built with `eframe`/`egui`, `wgpu` (DX12), Windows Media Foundation, and strictly-lazy WebView2 — zero Electron, Node.js, or Python runtimes. Runs at **`~4.6 MB` idle daemon RAM** and **`0%` idle GPU**, with a **`1920 × 1080` render cap** to avoid unnecessary 4K overhead.
-- **Video Wallpapers (`MP4` / `WebM` / `MKV`):** Hardware-accelerated Windows Media Foundation playback with exact D3D11 textured quad-blit scaling (**Fill**, **Fit**, **Stretch**, **Span**), volume/mute control, FPS limiting (`Auto`, `30 FPS`, `60 FPS`), and crisp `640 × 360` auto-generated thumbnails.
-- **Native `WGSL` & `HLSL` Shaders:** Run custom GPU shaders with configurable **Shader Scale** (`0.5x`, `0.75x`, `1.0x`), animation **Speed**, **Tint** color, and optional **Audio Reactive** frequency response.
-- **Strictly-Lazy HTML / Lively Web Wallpapers:** Uses the OS Microsoft Edge WebView2 runtime on demand when a Web wallpaper is active and shuts down WebView2 child processes completely when switching away, pausing, or clearing. Includes a dynamic **`Customise`** panel reading `LivelyProperties.json` controls (coat dropdowns, sliders, checkboxes, colors, labels) with live `livelyPropertyListener` updates and persistent overrides.
-- **Universal WinUI-Style Color Picker:** Shared across Cursor Effects, Web `Customise` color properties, and Shader Tint — featuring a 2D Hue × Saturation spectrum, Brightness/Value slider, `RGB` / `HSV` numeric channels, `#RRGGBB` hex input, and a screen **Eyedropper**.
-- **10 + 1 Procedural Cursor Effects:** Decoupled from wallpaper sources (works over any wallpaper or none at all), with **`Desktop Only`** vs **`Everywhere`** overlay scope, live preview box, system tray quick toggle, and **`None`** mode releasing the GDI/DIBSurface buffer and stopping tracking completely:
-  - `Glow Trail` (Catmull-Rom spline ribbon), `Stardust Sparkles`, `Ripple Rings`, `Pulse Halo`, `Floating Orbs`, `Mini Constellation`, `Magnetic Orbit`, `Electric Arc`, `Petal Drift`, and `Aurora Mist`.
-- **Optional Auto-Change Wallpaper:** Strictly opt-in (`Off` by default) in **Settings**, supporting presets (`5 min`, `15 min`, `30 min`, `1 hr`), custom intervals (`10s` – `7d` in Seconds/Minutes/Hours), **Shuffle order** without immediate self-repeats, **Favorites only**, and **Next now**.
-- **Smart Auto-Pause:** Automatically pauses playback when fullscreen apps/games are active, on battery power (optional), or when the desktop is occluded.
+Built in pure Rust (`eframe`/`egui`, `wgpu` DX12, Windows Media Foundation, and strictly-lazy WebView2) with no Electron, Node.js, or Python runtimes:
+
+| Feature | Details |
+| :--- | :--- |
+| **Native Video Playback** | Hardware-accelerated `MP4`, `WebM`, and `MKV` playback with exact D3D11 quad-blit scaling (`Fill`, `Fit`, `Stretch`, `Span`), `1920 × 1080` cap, FPS limiter (`Auto`, `30 FPS`, `60 FPS`), volume/mute, and auto `640×360` thumbnails. |
+| **GPU Shaders (`WGSL` / `HLSL`)** | Run custom shaders with live `Render Scale` (`0.5x` / `0.75x` / `1.0x`), `Speed`, `Tint`, and optional Audio Reactive controls. |
+| **Lazy HTML / Lively Web Wallpapers** | Uses the OS Microsoft Edge WebView2 runtime only while a Web wallpaper is active (exits cleanly when switching away or pausing) and provides a dynamic **`Customise`** drawer for `LivelyProperties.json`. |
+| **Universal Color Picker** | WinUI-style 2D Hue × Saturation spectrum, brightness slider, `RGB` / `HSV` toggle, `#RRGGBB` hex input, and screen **Eyedropper** shared across Cursor Effects, Web `Customise`, and Shader Tint. |
+| **10 + 1 Cursor Effects** | `Glow Trail`, `Stardust Sparkles`, `Ripple Rings`, `Pulse Halo`, `Floating Orbs`, `Mini Constellation`, `Magnetic Orbit`, `Electric Arc`, `Petal Drift`, and `Aurora Mist`, plus `None` (drops buffer & tracking completely), with `Desktop Only` / `Everywhere` scope and tray quick toggle. |
+| **Optional Auto-Change Wallpaper** | Strictly opt-in (`Off` by default); configurable presets or custom interval (`10s–7d`), `Shuffle`, `Favorites only`, and `Next now`. |
+| **Smart Auto-Pause & Lightweight Idle** | Automatically pauses for fullscreen apps/games, battery mode, and desktop occlusion — idling at `~4.6 MB` daemon RAM and `0%` GPU. |
 
 ---
 
-## Quick Start & Custom Wallpapers
+## Installation
 
-1. Download and extract the latest Windows release (`Nivox-Wallpaper-v0.1.5-win64.zip`) from [GitHub Releases](https://github.com/nyb0406/Nivox-Wallpaper/releases/latest).
-2. Double-click **`nivox-studio.exe`** (it automatically launches and connects to `nivox-daemon.exe` and stays accessible from the system tray).
-3. Add your own wallpapers either by:
-   - Clicking **`+ Add Wallpaper`** in Studio (`MP4`, `WebM`, `MKV`, `WGSL`, `HLSL`, or `HTML/Lively`), **or**
-   - Dropping video files or Lively HTML wallpaper folders into the **`wallpapers/`** directory next to `nivox-studio.exe` (automatically discovered on startup).
-4. Configuration, library metadata, logs, and web property overrides are stored under `%APPDATA%\Nivox\`.
+Download your preferred package from [GitHub Releases](https://github.com/nyb0406/Nivox-Wallpaper/releases/latest):
 
-> **Note:** Interactive HTML/Lively wallpapers require the standard Microsoft Edge WebView2 Runtime (pre-installed on Windows 11 and most Windows 10 systems). Video, shader, and cursor features work even without WebView2.
+- **`Nivox-Wallpaper-v0.1.5-Setup.exe` (Recommended · 9.97 MB):** Per-user Windows installer — no extraction or admin rights required. Installs cleanly to `%LOCALAPPDATA%\Programs\Nivox Wallpaper` with a Start Menu shortcut, optional Desktop shortcut, and clean uninstall (preserves your `wallpapers/` folder and settings).
+- **`Nivox-Wallpaper-v0.1.5-win64.zip` (Portable · ~10.9 MB):** Extract to any folder and double-click `nivox-studio.exe` — no installation needed (`nivox-daemon.exe` starts automatically alongside it).
+
+Add your own wallpapers by clicking **`+ Add Wallpaper`** in Studio, or by placing `.mp4`/`.webm`/`.mkv` videos, `.wgsl`/`.hlsl` shaders, or Lively HTML folders inside the **`wallpapers/`** directory next to `nivox-studio.exe`. User settings, thumbnails, logs, and Lively customisations live under `%APPDATA%\Nivox\`.
+
+<details>
+<summary>Notes on Windows SmartScreen & Edge WebView2</summary>
+
+- **Windows SmartScreen:** Because local releases are not Authenticode code-signed yet, Windows may show a SmartScreen prompt on first launch — click **More info → Run anyway** if you want to proceed, or build directly from source below.
+- **Microsoft Edge WebView2 Runtime:** Required only when playing interactive HTML/Lively Web wallpapers (already pre-installed on Windows 11 and most Windows 10 systems). Video, shader, and cursor effect features work without WebView2.
+
+</details>
 
 ---
 
 ## Build from Source
 
-**Requirements:**
-- Windows 10 / 11 (x64)
-- Rust toolchain (`1.95+`, MSVC target `x86_64-pc-windows-msvc`)
-- Visual Studio Build Tools with C++ desktop workload & Windows 10/11 SDK (`rc.exe`)
+**Requirements:** Windows 10 / 11 (x64), Rust toolchain (`1.95+`, `x86_64-pc-windows-msvc`), and Visual Studio Build Tools (C++ desktop workload + Windows SDK `rc.exe`).
 
 ```powershell
+git clone https://github.com/nyb0406/Nivox-Wallpaper.git
+cd Nivox-Wallpaper
 cargo build --workspace --release
 ```
 
-Compiled release binaries are output to:
-- `target\release\nivox-studio.exe`
-- `target\release\nivox-daemon.exe`
+Compiled release binaries are written to `target\release\nivox-studio.exe` and `target\release\nivox-daemon.exe`.
 
 ---
 
-## Community & License
+## Contributing & License
 
-- **Discord:** [Join the Nivox Community](https://discord.gg/QkyzcuVEx)
-- **License:** MIT — see [LICENSE](LICENSE).
+- Pull requests and bug reports are welcome — please see [CONTRIBUTING.md](CONTRIBUTING.md) and [GitHub Issues](https://github.com/nyb0406/Nivox-Wallpaper/issues).
+- Licensed under **MIT** — see [LICENSE](LICENSE) and [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt).
+
+<hr />
+
+<p align="center">
+  <strong>Built by <a href="https://github.com/nyb0406">Nayab</a></strong><br />
+  <a href="https://github.com/nyb0406">GitHub</a> · <a href="https://discord.gg/QkyzcuVEx">Discord</a> · <a href="https://github.com/nyb0406/Nivox-Wallpaper/issues">Issues</a>
+</p>
