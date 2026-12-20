@@ -618,13 +618,13 @@ pub struct Config {
     #[serde(default)]
     pub seeded_examples: bool,
     /// Automatically check, download, and install verified GitHub updates on Studio launch.
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub auto_update: bool,
     /// Opt-in anonymous crash reporting and daily hardware summary (default off).
     #[serde(default)]
     pub diagnostics_enabled: bool,
     /// Whether the one-time Studio diagnostics consent prompt has been answered.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub diagnostics_prompt_shown: bool,
     /// Independent procedural cursor effects settings.
     #[serde(default)]
@@ -1688,8 +1688,21 @@ mod tests {
     fn config_defaults_and_config_path() {
         let cfg = Config::default();
         assert!(!cfg.seeded_examples);
+        assert!(!cfg.auto_update);
+        assert!(cfg.diagnostics_prompt_shown);
+
         let parsed: Config = serde_json::from_str("{}").unwrap();
         assert!(!parsed.seeded_examples);
+        assert!(!parsed.auto_update);
+        assert!(parsed.diagnostics_prompt_shown);
+
+        let partial: Config =
+            serde_json::from_str(r#"{"paused": true, "volume": 42}"#).unwrap();
+        assert!(partial.paused);
+        assert_eq!(partial.volume, 42);
+        assert!(!partial.auto_update);
+        assert!(partial.diagnostics_prompt_shown);
+
         let path = config_path().unwrap();
         assert_eq!(
             path.file_name().and_then(|n| n.to_str()),
