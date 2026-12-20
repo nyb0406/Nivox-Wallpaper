@@ -22,10 +22,10 @@ use windows::{
 };
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Disabled in Nivox Wallpaper by default until configured for your own release repo.
-pub const UPDATER_ENABLED: bool = false;
+/// Enables checking, downloading, and SHA-256 verifying official GitHub releases.
+pub const UPDATER_ENABLED: bool = true;
 const GITHUB_API_HOST: &str = "api.github.com";
-const GITHUB_LATEST_PATH: &str = "";
+const GITHUB_LATEST_PATH: &str = "/repos/nyb0406/Nivox-Wallpaper/releases/latest";
 const INSTALLER_ASSET_NAME: &str = "Nivox-Wallpaper-Setup.exe";
 const CHECKSUM_ASSET_NAME: &str = "SHA256SUMS.txt";
 const MIN_INSTALLER_BYTES: u64 = 1_000_000;
@@ -252,16 +252,17 @@ pub fn record_attempt(version: &str) {
     }
 }
 
-pub fn check_latest() -> Result<Option<UpdateInfo>> {
-    if !UPDATER_ENABLED {
-        return Ok(None);
-    }
-    let current = Version::parse(CURRENT_VERSION)
-        .with_context(|| format!("Invalid current version {CURRENT_VERSION}"))?;
-    let api_url = format!("https://{GITHUB_API_HOST}{GITHUB_LATEST_PATH}");
-    let body = fetch_bytes(&api_url, MAX_API_BYTES)?;
+struct ReleaseCandidate {
+    version: Version,
+    tag_name: String,
+    installer: ReleaseAsset,
+    checksum: ReleaseAsset,
+    notes: String,
+}
+
+fn parse_release_candidate(body: &[u8], current: Version) -> Result<Option<ReleaseCandidate>> {
     let release: ReleasePayload =
-        serde_json::from_slice(&body).context("Parse GitHub release response")?;
+        serde_json::from_slice(body).context("Parse GitHub release response")?;
     if release.draft || release.prerelease {
         return Ok(None);
     }
@@ -271,35 +272,56 @@ pub fn check_latest() -> Result<Option<UpdateInfo>> {
     if remote <= current {
         return Ok(None);
     }
-    let installer = release
-        .assets
-        .iter()
-        .find(|asset| asset.name.eq_ignore_ascii_case(INSTALLER_ASSET_NAME))
-        .context("Release is missing Nivox-Wallpaper-Setup.exe")?;
-    let checksum_asset = release
-        .assets
-        .iter()
-        .find(|asset| asset.name.eq_ignore_ascii_case(CHECKSUM_ASSET_NAME))
-        .context("Release is missing SHA256SUMS.txt")?;
+    let mut installer = None;
+    let mut checksum = None;
+    for asset in release.assets {
+        if installer.is_none() && asset.name.eq_ignore_ascii_case(INSTALLER_ASSET_NAME) {
+            installer = Some(asset);
+        } else if checksum.is_none() && asset.name.eq_ignore_ascii_case(CHECKSUM_ASSET_NAME) {
+            checksum = Some(asset);
+        }
+    }
+    let installer = installer.context("Release is missing Nivox-Wallpaper-Setup.exe")?;
+    let checksum = checksum.context("Release is missing SHA256SUMS.txt")?;
     if installer.size < MIN_INSTALLER_BYTES || installer.size > MAX_INSTALLER_BYTES {
         bail!("Installer size out of expected bounds: {}", installer.size);
     }
     if !is_trusted_github_url(&installer.browser_download_url)
-        || !is_trusted_github_url(&checksum_asset.browser_download_url)
+        || !is_trusted_github_url(&checksum.browser_download_url)
     {
         bail!("Release asset URL is outside trusted GitHub hosts");
     }
-    let sums_bytes = fetch_bytes(&checksum_asset.browser_download_url, 64 * 1024)?;
+    Ok(Some(ReleaseCandidate {
+        version: remote,
+        tag_name: release.tag_name,
+        installer,
+        checksum,
+        notes: release.body.unwrap_or_default(),
+    }))
+}
+
+pub fn check_latest() -> Result<Option<UpdateInfo>> {
+    if !UPDATER_ENABLED {
+        return Ok(None);
+    }
+    let current = Version::parse(CURRENT_VERSION)
+        .with_context(|| format!("Invalid current version {CURRENT_VERSION}"))?;
+    let api_url = format!("https://{GITHUB_API_HOST}{GITHUB_LATEST_PATH}");
+    let body = fetch_bytes(&api_url, MAX_API_BYTES)?;
+    let Some(candidate) = parse_release_candidate(&body, current)? else {
+        return Ok(None);
+    };
+    let sums_bytes = fetch_bytes(&candidate.checksum.browser_download_url, 64 * 1024)?;
     let sums_text = String::from_utf8(sums_bytes).context("SHA256SUMS.txt must be UTF-8")?;
     let expected_sha256 = parse_sha256sums(&sums_text, INSTALLER_ASSET_NAME)
         .context("SHA256SUMS.txt does not contain a valid digest for Nivox-Wallpaper-Setup.exe")?;
     Ok(Some(UpdateInfo {
-        version: remote.to_string(),
-        tag: release.tag_name,
-        installer_url: installer.browser_download_url.clone(),
-        installer_size: installer.size,
+        version: candidate.version.to_string(),
+        tag: candidate.tag_name,
+        installer_url: candidate.installer.browser_download_url,
+        installer_size: candidate.installer.size,
         expected_sha256,
-        notes: release.body.unwrap_or_default(),
+        notes: candidate.notes,
     }))
 }
 
@@ -748,6 +770,82 @@ mod tests {
         assert_eq!(
             digest,
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn release_candidate_parsing_and_sha256_mismatch_rejection() {
+        assert!(UPDATER_ENABLED);
+        assert_eq!(
+            GITHUB_LATEST_PATH,
+            "/repos/nyb0406/Nivox-Wallpaper/releases/latest"
+        );
+
+        let payload = br#"{
+            "tag_name": "v0.2.0",
+            "draft": false,
+            "prerelease": false,
+            "body": "Notes",
+            "assets": [
+                {
+                    "name": "Nivox-Wallpaper-Setup.exe",
+                    "browser_download_url": "https://github.com/nyb0406/Nivox-Wallpaper/releases/download/v0.2.0/Nivox-Wallpaper-Setup.exe",
+                    "size": 10500000
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/nyb0406/Nivox-Wallpaper/releases/download/v0.2.0/SHA256SUMS.txt",
+                    "size": 256
+                }
+            ]
+        }"#;
+        let current = Version::parse("0.1.5").unwrap();
+        let candidate = parse_release_candidate(payload, current)
+            .unwrap()
+            .expect("v0.2.0 should be newer than 0.1.5");
+        assert_eq!(candidate.version.to_string(), "0.2.0");
+        assert_eq!(candidate.installer.name, INSTALLER_ASSET_NAME);
+        assert_eq!(candidate.checksum.name, CHECKSUM_ASSET_NAME);
+
+        // Older/same version yields None
+        assert!(
+            parse_release_candidate(payload, Version::parse("0.2.0").unwrap())
+                .unwrap()
+                .is_none()
+        );
+
+        // Untrusted download host is rejected
+        let evil_payload = br#"{
+            "tag_name": "v0.2.0",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {
+                    "name": "Nivox-Wallpaper-Setup.exe",
+                    "browser_download_url": "https://evil.example/Nivox-Wallpaper-Setup.exe",
+                    "size": 10500000
+                },
+                {
+                    "name": "SHA256SUMS.txt",
+                    "browser_download_url": "https://github.com/nyb0406/Nivox-Wallpaper/releases/download/v0.2.0/SHA256SUMS.txt",
+                    "size": 256
+                }
+            ]
+        }"#;
+        assert!(parse_release_candidate(evil_payload, current).is_err());
+
+        // SHA-256 mismatch is rejected by verify_pe_and_sha256
+        let mut pe = tempfile::NamedTempFile::new().unwrap();
+        pe.write_all(b"MZdummy-installer-bytes").unwrap();
+        pe.flush().unwrap();
+        let real_digest = sha256_file_cng(pe.path()).unwrap();
+        assert!(verify_pe_and_sha256(pe.path(), &real_digest).is_ok());
+        assert!(
+            verify_pe_and_sha256(
+                pe.path(),
+                "0000000000000000000000000000000000000000000000000000000000000000"
+            )
+            .is_err()
         );
     }
 
