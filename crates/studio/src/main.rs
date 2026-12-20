@@ -676,10 +676,7 @@ struct Studio {
     update_events: mpsc::Receiver<UpdateEvent>,
     update_state: UpdateState,
     auto_check_sent: bool,
-    diag_sync_sent: bool,
     remote_flags: diagnostics::RemoteFlags,
-    gpu_backend_name: String,
-    gpu_vendor_name: String,
     started_at: Instant,
     pending_install: Option<(String, PathBuf, Instant)>,
     volume: u8,
@@ -697,13 +694,6 @@ impl Studio {
         remote_flags: diagnostics::RemoteFlags,
     ) -> Self {
         updater::cleanup_old_updates();
-        let (gpu_backend_name, gpu_vendor_name) = render
-            .as_ref()
-            .map(|r| {
-                let info = r.adapter.get_info();
-                (format!("{:?}", info.backend), info.name.clone())
-            })
-            .unwrap_or_else(|| ("unknown".to_owned(), "unknown".to_owned()));
         let config = Config::default();
         let (requests, input) = mpsc::channel();
         let (output, replies) = mpsc::channel();
@@ -750,10 +740,7 @@ impl Studio {
             update_events,
             update_state: UpdateState::Idle,
             auto_check_sent: false,
-            diag_sync_sent: false,
             remote_flags,
-            gpu_backend_name,
-            gpu_vendor_name,
             started_at: Instant::now(),
             pending_install: None,
             transparent,
@@ -931,15 +918,6 @@ impl Studio {
                     self.connection_error = None;
                     let auto_update = reply.snapshot.config.auto_update;
                     self.snapshot = reply.snapshot;
-                    if !self.diag_sync_sent && self.snapshot.config.diagnostics_enabled {
-                        self.diag_sync_sent = true;
-                        diagnostics::spawn_background_sync(
-                            self.snapshot.clone(),
-                            updater::CURRENT_VERSION.to_owned(),
-                            self.gpu_backend_name.clone(),
-                            self.gpu_vendor_name.clone(),
-                        );
-                    }
                     if !self.auto_check_sent {
                         self.auto_check_sent = true;
                         if auto_update && !self.remote_flags.pause_auto_update {
@@ -1306,7 +1284,6 @@ impl eframe::App for Studio {
         self.inspector(&mut child(ui, right, "inspector"), right);
         self.draw_dialog(ui.ctx());
         self.draw_customise_drawer(ui.ctx());
-        self.draw_diagnostics_prompt(ui.ctx());
         self.draw_update_overlay(ui.ctx());
         self.notifications(ui, content);
         color_picker::draw_eyedropper_overlay(ui.ctx(), &self.eyedropper);

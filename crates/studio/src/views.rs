@@ -1067,22 +1067,6 @@ impl Studio {
                 }
             }
         });
-        group(ui, "Diagnostics & privacy", |ui| {
-            let diagnostics_enabled = self.snapshot.config.diagnostics_enabled;
-            if setting(
-                ui,
-                "Share anonymous crash reports & hardware info",
-                diagnostics_enabled,
-            ) {
-                self.command(Command::SetDiagnostics(!diagnostics_enabled));
-            }
-            ui.label(
-                RichText::new(
-                    "Default off. Redacts paths, usernames, hostnames, and filenames before sending.",
-                )
-                .color(MUTED),
-            );
-        });
         group(ui, "Auto-change wallpaper", |ui| {
             let mut rot = self.snapshot.config.rotation.clone();
             let total_count = self.snapshot.config.library.len();
@@ -1340,52 +1324,6 @@ impl Studio {
             self.command(command);
         } else if keep {
             self.dialog = Some(dialog);
-        }
-    }
-
-    pub(super) fn draw_diagnostics_prompt(&mut self, ctx: &egui::Context) {
-        if !self.connected
-            || self.snapshot.config.diagnostics_prompt_shown
-            || self.snapshot.config.diagnostics_enabled
-            || self.dialog.is_some()
-            || matches!(self.update_state, UpdateState::Installing { .. })
-        {
-            return;
-        }
-        let mut action: Option<Command> = None;
-        egui::Window::new("Anonymous diagnostics")
-            .collapsible(false)
-            .resizable(false)
-            .title_bar(false)
-            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -56.0))
-            .show(ctx, |ui| {
-                ui.set_width(440.0);
-                ui.label(
-                    RichText::new("Help improve Nivox Wallpaper?")
-                        .size(14.5)
-                        .strong()
-                        .color(TEXT),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "Share optional anonymous crash reports and OS/GPU info (paths and filenames redacted) to fix issues faster. You can change this anytime in Settings.",
-                    )
-                    .size(12.0)
-                    .color(MUTED),
-                );
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Allow").clicked() {
-                        action = Some(Command::SetDiagnostics(true));
-                    }
-                    if ui.button("No thanks").clicked() {
-                        action = Some(Command::DismissDiagnosticsPrompt);
-                    }
-                });
-            });
-        if let Some(cmd) = action {
-            self.command(cmd);
         }
     }
 
