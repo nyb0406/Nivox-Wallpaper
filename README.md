@@ -8,19 +8,7 @@
 
 <p>Play videos, GPU shaders, or interactive HTML/Lively wallpapers right behind your desktop icons with minimal idle CPU, RAM, and GPU overhead.</p>
 
-<p>
-  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-7C3AED?style=for-the-badge&logo=windows11&logoColor=white" alt="Windows 10 / 11 x64" />
-  <img src="https://img.shields.io/badge/Built%20With-Rust-27272A?style=for-the-badge&logo=rust&logoColor=white" alt="Built With Rust" />
-  <a href="https://github.com/nyb0406/Nivox-Wallpaper/releases/latest">
-    <img src="https://img.shields.io/github/v/release/nyb0406/Nivox-Wallpaper?style=for-the-badge&color=8B5CF6&label=Release" alt="Latest Release" />
-  </a>
-  <a href="https://github.com/nyb0406/Nivox-Wallpaper/stargazers">
-    <img src="https://img.shields.io/github/stars/nyb0406/Nivox-Wallpaper?style=for-the-badge&color=6D28D9" alt="GitHub Stars" />
-  </a>
-  <a href="LICENSE">
-    <img src="https://img.shields.io/badge/License-MIT-4C1D95?style=for-the-badge" alt="MIT License" />
-  </a>
-</p>
+<p><img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-7C3AED?style=for-the-badge&logo=windows11&logoColor=white" alt="Windows 10 / 11 x64" /> <img src="https://img.shields.io/badge/License-MIT-4C1D95?style=for-the-badge" alt="MIT License" /></p>
 
 <p>
   <a href="https://github.com/nyb0406/Nivox-Wallpaper/releases/latest">Download Latest</a> ·
