@@ -1,6 +1,6 @@
 Nivox's source code is licensed under MIT (originally forked from M7Wallpaper). This file lists licenses for the Rust dependencies recorded in Cargo.lock; it does not relicense those dependencies.
 
-The installer also bundles Microsoft's DirectX Shader Compiler. Its license files and notices are shipped beside DXC under tools/dxc.
+Microsoft's DirectX Shader Compiler (DXC) is not bundled with the installer or portable zip. Users who want HLSL shader compilation can provide dxc.exe (with dxcompiler.dll and dxil.dll) via the Windows SDK, PATH, or tools/dxc/.
 
 ---
 
