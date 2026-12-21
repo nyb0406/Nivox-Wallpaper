@@ -26,3 +26,5 @@ cargo test --workspace
 ```
 
 Keep commits focused, descriptive, and free of generated artifacts (`target/`, `*.exe`, `*.zip`, `*.log`, or local `wallpapers/` media).
+
+Maintainers preparing a release should follow the checklist in [docs/RELEASING.md](docs/RELEASING.md).
