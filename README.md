@@ -48,7 +48,7 @@ Download your preferred package from [GitHub Releases](https://github.com/nyb040
 - **`Nivox-Wallpaper-Setup.exe` (Recommended Installer):** Per-user Windows installer — no extraction or admin rights required. Installs cleanly to `%LOCALAPPDATA%\Programs\Nivox Wallpaper` with a Start Menu shortcut, optional Desktop shortcut, and clean uninstall (preserves your `wallpapers/` folder and settings).
 - **`Nivox-Wallpaper-v0.1.6-win64.zip` (Portable):** Extract to any folder and double-click `nivox-studio.exe` — no installation needed (`nivox-daemon.exe` starts automatically alongside it).
 
-> **Upgrading from `v0.1.5`:** Please download and install `v0.1.6` manually once; starting with `v0.1.6`, in-app updates work automatically.
+> **Upgrading from `v0.1.5`:** Please download and install `v0.1.6` manually once; starting with `v0.1.6`, in-app update checks work (auto-update stays off unless you enable it).
 
 Add your own wallpapers by clicking **`+ Add Wallpaper`** in Studio, or by placing `.mp4`/`.webm`/`.mkv` videos, `.wgsl`/`.hlsl` shaders, or Lively HTML folders inside the **`wallpapers/`** directory next to `nivox-studio.exe`. User settings, thumbnails, logs, and Lively customisations live under `%APPDATA%\Nivox\`.
 
@@ -65,7 +65,7 @@ Add your own wallpapers by clicking **`+ Add Wallpaper`** in Studio, or by placi
 
 ## Build from Source
 
-**Requirements:** Windows 10 / 11 (x64), Rust toolchain (`1.95+`, `x86_64-pc-windows-msvc`), and Visual Studio Build Tools (C++ desktop workload + Windows SDK `rc.exe`).
+**Requirements:** Windows 10 / 11 (x64), Rust toolchain (`1.95+` minimum supported; `rust-toolchain.toml` pins `1.100.1` for CI and reproducible builds, `x86_64-pc-windows-msvc`), and Visual Studio Build Tools (C++ desktop workload + Windows SDK `rc.exe`).
 
 ```powershell
 git clone https://github.com/nyb0406/Nivox-Wallpaper.git

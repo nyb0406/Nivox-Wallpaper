@@ -64,3 +64,4 @@ Format required: `<64-char lowercase hex> *Nivox-Wallpaper-Setup.exe`.
 2. Smoke-test on Windows:
    - Run `Nivox-Wallpaper-Setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`, launch installed `nivox-studio.exe`, confirm `nivox-daemon.exe` starts, then uninstall cleanly (`unins000.exe /VERYSILENT`) and confirm `wallpapers\` and `%APPDATA%\Nivox\` are preserved.
 3. Verify `SHA256SUMS.txt` matches the uploaded `Nivox-Wallpaper-Setup.exe`.
+4. Confirm the uploaded zip's `THIRD-PARTY-NOTICES.txt` matches `main` and that all 3 asset timestamps are newer than the final docs commit.

@@ -19,6 +19,7 @@ nivox-shared.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "system_fonts", "accesskit", "clipboard", "wgpu_no_default_features"] }
+# Pinned to wgpu 30 to match eframe / egui-wgpu 0.38.0; nivox-daemon uses wgpu 31 in a separate process.
 wgpu = { version = "30", default-features = false, features = ["std", "dx12", "vulkan", "gles", "wgsl", "spirv"] }
 bytemuck = "1"
 pollster.workspace = true

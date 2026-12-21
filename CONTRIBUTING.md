@@ -20,8 +20,8 @@ Before opening an issue on [GitHub Issues](https://github.com/nyb0406/Nivox-Wall
 Before submitting a pull request, run the workspace checks locally inside an MSVC environment (`x86_64-pc-windows-msvc`):
 
 ```powershell
-cargo check --workspace
-cargo clippy --workspace
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
