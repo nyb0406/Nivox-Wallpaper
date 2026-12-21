@@ -721,7 +721,7 @@ mod tests {
 
     #[test]
     fn parse_sha256sums_extracts_installer_digest() {
-        let body = "8a8435c8cf90cfa7cf94a515a2bceebef31ca1e2087ff5b9764b21ea41dd4112 *Nivox-Wallpaper-Setup.exe\n";
+        let body = "deadbeef *Other.zip\n8A8435C8CF90CFA7CF94A515A2BCEEBEF31CA1E2087FF5B9764B21EA41DD4112 *Nivox-Wallpaper-Setup.exe\n";
         assert_eq!(
             parse_sha256sums(body, INSTALLER_ASSET_NAME).as_deref(),
             Some("8a8435c8cf90cfa7cf94a515a2bceebef31ca1e2087ff5b9764b21ea41dd4112")
@@ -797,10 +797,10 @@ mod tests {
                 }
             ]
         }"#;
-        let current = Version::parse("0.1.5").unwrap();
+        let current = Version::parse("0.1.6").unwrap();
         let candidate = parse_release_candidate(payload, current)
             .unwrap()
-            .expect("v0.2.0 should be newer than 0.1.5");
+            .expect("v0.2.0 should be newer than 0.1.6");
         assert_eq!(candidate.version.to_string(), "0.2.0");
         assert_eq!(candidate.installer.name, INSTALLER_ASSET_NAME);
         assert_eq!(candidate.checksum.name, CHECKSUM_ASSET_NAME);

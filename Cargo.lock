@@ -2269,7 +2269,7 @@ dependencies = [
 
 [[package]]
 name = "nivox-daemon"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -2293,7 +2293,7 @@ dependencies = [
 
 [[package]]
 name = "nivox-shared"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "interprocess",
@@ -2305,7 +2305,7 @@ dependencies = [
 
 [[package]]
 name = "nivox-studio"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "bytemuck",
