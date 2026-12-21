@@ -1,5 +1,5 @@
 #define AppName "Nivox Wallpaper"
-#define AppVersion "0.1.7"
+#define AppVersion "0.1.8"
 #define AppPublisher "Nayab"
 #define AppURL "https://github.com/nyb0406/Nivox-Wallpaper"
 

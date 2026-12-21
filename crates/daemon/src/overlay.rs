@@ -7,14 +7,14 @@ use std::{
 
 use anyhow::{Context, Result};
 use nivox_shared::{
-    CursorEffectKind, CursorSettings, OverlayScope,
+    CursorEffectKind, CursorSettings, OverlayScope, append_log,
     effects::{Canvas, EffectEngine},
 };
 use windows::{
     Win32::{
         Foundation::{CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
         Graphics::{
-            Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+            Dwm::{DWMWA_CLOAK, DWMWA_CLOAKED, DwmGetWindowAttribute, DwmSetWindowAttribute},
             Gdi::{
                 AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
                 CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
@@ -31,7 +31,10 @@ use windows::{
         },
         UI::{
             Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
-            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON, VK_SNAPSHOT},
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, VK_LBUTTON, VK_LWIN, VK_RBUTTON, VK_RWIN, VK_S, VK_SHIFT,
+                VK_SNAPSHOT,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -40,6 +43,7 @@ use windows::{
 
 const OVERLAY_CLASS: PCWSTR = w!("NivoxCursorOverlay");
 const ENV_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+const PRE_HIDE_COOLDOWN: Duration = Duration::from_millis(600);
 const CAPTURE_COOLDOWN: Duration = Duration::from_millis(1500);
 const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
 
@@ -53,12 +57,40 @@ enum OverlayVisibility {
     Show,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureTrigger {
+    None,
+    WinShiftPreHide,
+    WinShiftS,
+    PrintScreen,
+}
+
 fn overlay_window_ex_style() -> WINDOW_EX_STYLE {
     WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
 }
 
 fn capture_cooldown_active(now: Instant, cooldown_until: Option<Instant>) -> bool {
     cooldown_until.is_some_and(|until| now < until)
+}
+
+fn evaluate_capture_hotkey(
+    win_down: bool,
+    shift_down: bool,
+    s_down: bool,
+    snapshot_down: bool,
+    was_snapshot_down: bool,
+    snapshot_latched: bool,
+) -> CaptureTrigger {
+    if (snapshot_down && !was_snapshot_down) || snapshot_latched {
+        return CaptureTrigger::PrintScreen;
+    }
+    if win_down && shift_down {
+        if s_down {
+            return CaptureTrigger::WinShiftS;
+        }
+        return CaptureTrigger::WinShiftPreHide;
+    }
+    CaptureTrigger::None
 }
 
 fn next_overlay_visibility(
@@ -94,8 +126,10 @@ unsafe extern "system" fn capture_win_event_proc(
         CAPTURE_EVENT_SEEN.store(true, Ordering::Release);
         let raw = OVERLAY_HWND_RAW.load(Ordering::Acquire);
         if raw != 0 {
+            let ov = HWND(raw as *mut _);
+            set_window_cloaked(ov, true);
             // SAFETY: `OVERLAY_HWND_RAW` points to this UI thread's live overlay HWND.
-            let _ = unsafe { ShowWindow(HWND(raw as *mut _), SW_HIDE) };
+            let _ = unsafe { ShowWindow(ov, SW_HIDE) };
         }
     }
 }
@@ -217,6 +251,8 @@ pub struct CursorOverlay {
     paused_by_env: bool,
     fast_mode: bool,
     was_snapshot_down: bool,
+    last_trigger_logged: CaptureTrigger,
+    logged_capture_window: bool,
     capture_cooldown_until: Option<Instant>,
     win_event_hooks: Vec<HWINEVENTHOOK>,
 }
@@ -260,6 +296,7 @@ impl CursorOverlay {
             let mut win_event_hooks = Vec::new();
             for event in [
                 EVENT_SYSTEM_FOREGROUND,
+                EVENT_OBJECT_CREATE,
                 EVENT_OBJECT_SHOW,
                 EVENT_OBJECT_UNCLOAKED,
             ] {
@@ -296,14 +333,22 @@ impl CursorOverlay {
                 paused_by_env: false,
                 fast_mode: false,
                 was_snapshot_down: false,
+                last_trigger_logged: CaptureTrigger::None,
+                logged_capture_window: false,
                 capture_cooldown_until: None,
                 win_event_hooks,
             })
         }
     }
 
-    pub fn is_fast_mode(&self) -> bool {
-        self.fast_mode
+    pub fn poll_wait_ms(&self) -> u32 {
+        if self.fast_mode {
+            16
+        } else if self.paused_by_env {
+            100
+        } else {
+            33
+        }
     }
 
     pub fn apply_settings(&mut self, settings: &CursorSettings) {
@@ -316,7 +361,10 @@ impl CursorOverlay {
         self.last_tick = Instant::now();
         self.cleared_while_idle = false;
         self.last_env_check = Instant::now() - ENV_CHECK_INTERVAL;
-        self.paused_by_env = should_pause_env(settings);
+        let hotkey_blocked = current_capture_hotkey(&mut self.was_snapshot_down)
+            != CaptureTrigger::None
+            || capture_cooldown_active(self.last_tick, self.capture_cooldown_until);
+        self.paused_by_env = hotkey_blocked || should_pause_env(settings);
         if self.paused_by_env || self.engine.is_idle(settings) {
             // Do not keep an empty fullscreen WS_VISIBLE window hovering while idle or capturing.
             self.hide();
@@ -334,18 +382,22 @@ impl CursorOverlay {
         self.last_cursor = None;
         self.capture_cooldown_until = None;
         self.was_snapshot_down = false;
+        self.last_trigger_logged = CaptureTrigger::None;
+        self.logged_capture_window = false;
         CAPTURE_EVENT_SEEN.store(false, Ordering::Release);
         self.fast_mode = false;
     }
 
     pub fn hide(&mut self) {
-        if self.visible {
+        set_window_cloaked(self.hwnd, true);
+        // SAFETY: Valid overlay HWND owned by this thread; always enforce SW_HIDE if still shown.
+        if self.visible || unsafe { IsWindowVisible(self.hwnd).as_bool() } {
             // SAFETY: Valid overlay HWND owned by this thread.
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
-            self.visible = false;
         }
+        self.visible = false;
         self.fast_mode = false;
     }
 
@@ -376,6 +428,7 @@ impl CursorOverlay {
     }
 
     fn position_window(&mut self, scope: OverlayScope) {
+        set_window_cloaked(self.hwnd, false);
         // SAFETY: Updates Z-order using valid top-level window handles without activating.
         unsafe {
             let insert_after = match scope {
@@ -419,52 +472,121 @@ impl CursorOverlay {
         let dt = (now - self.last_tick).as_secs_f32().clamp(0.001, 0.05);
         self.last_tick = now;
 
-        // Read VK_SNAPSHOT via GetAsyncKeyState (no keyboard hook, never swallows PrtSc).
-        // Both rising edge and latched bit 0 trigger a short cooldown so rapid PrtSc taps
-        // between ticks suppress the overlay immediately.
-        // SAFETY: Standard Win32 key-state query.
-        let snap_state = unsafe { GetAsyncKeyState(VK_SNAPSHOT.0 as i32) as u16 };
-        let snap_down = (snap_state & 0x8000) != 0;
-        let snap_latched = (snap_state & 0x0001) != 0;
-        if (snap_down && !self.was_snapshot_down) || snap_latched {
-            self.capture_cooldown_until = Some(now + CAPTURE_COOLDOWN);
-            self.paused_by_env = true;
-            self.engine.clear();
-            self.clear_surface();
-            self.hide();
+        // Check Win+Shift, Win+Shift+S, and VK_SNAPSHOT (no keyboard hook, never swallows keys).
+        let trigger = current_capture_hotkey(&mut self.was_snapshot_down);
+        match trigger {
+            CaptureTrigger::PrintScreen => {
+                let until = now + CAPTURE_COOLDOWN;
+                self.capture_cooldown_until =
+                    Some(self.capture_cooldown_until.map_or(until, |c| c.max(until)));
+                if self.last_trigger_logged != CaptureTrigger::PrintScreen {
+                    append_log(
+                        "daemon.log",
+                        "INFO",
+                        "Cursor overlay suppressed (1500ms): PrintScreen (VK_SNAPSHOT)",
+                    );
+                    self.last_trigger_logged = CaptureTrigger::PrintScreen;
+                }
+                self.paused_by_env = true;
+                self.hide();
+                self.engine.clear();
+                self.clear_surface();
+            }
+            CaptureTrigger::WinShiftS => {
+                let until = now + CAPTURE_COOLDOWN;
+                self.capture_cooldown_until =
+                    Some(self.capture_cooldown_until.map_or(until, |c| c.max(until)));
+                if self.last_trigger_logged != CaptureTrigger::WinShiftS {
+                    append_log(
+                        "daemon.log",
+                        "INFO",
+                        "Cursor overlay suppressed (1500ms): Win+Shift+S",
+                    );
+                    self.last_trigger_logged = CaptureTrigger::WinShiftS;
+                }
+                self.paused_by_env = true;
+                self.hide();
+                self.engine.clear();
+                self.clear_surface();
+            }
+            CaptureTrigger::WinShiftPreHide => {
+                let until = now + PRE_HIDE_COOLDOWN;
+                self.capture_cooldown_until =
+                    Some(self.capture_cooldown_until.map_or(until, |c| c.max(until)));
+                if self.last_trigger_logged == CaptureTrigger::None {
+                    append_log(
+                        "daemon.log",
+                        "INFO",
+                        "Cursor overlay pre-hidden (600ms): Win+Shift held",
+                    );
+                    self.last_trigger_logged = CaptureTrigger::WinShiftPreHide;
+                }
+                self.paused_by_env = true;
+                self.hide();
+                self.engine.clear();
+                self.clear_surface();
+            }
+            CaptureTrigger::None => {}
         }
-        self.was_snapshot_down = snap_down;
 
         if CAPTURE_EVENT_SEEN.swap(false, Ordering::AcqRel) {
-            // The out-of-context WinEvent hook may already have hidden the HWND via Win32.
-            self.visible = false;
+            if !self.logged_capture_window {
+                let desc = find_active_capture_window_desc()
+                    .unwrap_or_else(|| "WinEvent capture window".into());
+                append_log(
+                    "daemon.log",
+                    "INFO",
+                    &format!("Cursor overlay suppressed via WinEvent: {desc}"),
+                );
+                self.logged_capture_window = true;
+            }
             self.paused_by_env = true;
             self.last_env_check = now;
+            self.hide();
             self.engine.clear();
             self.clear_surface();
-            self.hide();
         }
 
         let in_cooldown = capture_cooldown_active(now, self.capture_cooldown_until);
         if !in_cooldown {
             self.capture_cooldown_until = None;
+            if trigger == CaptureTrigger::None {
+                self.last_trigger_logged = CaptureTrigger::None;
+            }
         }
 
-        // Cheap every-tick foreground capture check avoids even a 1-frame topmost conflict
-        // when Win+Shift+S / Snipping Tool opens mid-motion; full EnumWindows runs every 100ms.
+        // Foreground capture check runs every active tick; full EnumWindows runs every 100ms
+        // as fallback alongside the WinEvent hooks.
         let fg_snipping = is_foreground_capture_window();
         if in_cooldown
             || fg_snipping
             || now.duration_since(self.last_env_check) >= ENV_CHECK_INTERVAL
         {
             self.last_env_check = now;
-            let should_pause = in_cooldown || fg_snipping || should_pause_env(settings);
+            let active_capture = fg_snipping.then(find_active_capture_window_desc).flatten();
+            let snipping_desc = active_capture.or_else(find_active_capture_window_desc);
+            if let Some(ref desc) = snipping_desc
+                && !self.logged_capture_window
+            {
+                append_log(
+                    "daemon.log",
+                    "INFO",
+                    &format!("Cursor overlay suppressed by capture window: {desc}"),
+                );
+                self.logged_capture_window = true;
+            } else if snipping_desc.is_none() {
+                self.logged_capture_window = false;
+            }
+            let should_pause = in_cooldown
+                || snipping_desc.is_some()
+                || (settings.pause_on_fullscreen && is_fullscreen_app_active())
+                || (settings.scope == OverlayScope::DesktopOnly && !is_desktop_foreground());
             if should_pause != self.paused_by_env {
                 self.paused_by_env = should_pause;
                 if should_pause {
+                    self.hide();
                     self.engine.clear();
                     self.clear_surface();
-                    self.hide();
                 }
             }
         }
@@ -514,13 +636,18 @@ impl CursorOverlay {
                 false
             }
             OverlayVisibility::Show => {
+                if capture_cooldown_active(now, self.capture_cooldown_until) {
+                    self.paused_by_env = true;
+                    self.hide();
+                    return false;
+                }
                 if !self.visible {
                     self.last_env_check = now;
                     if should_pause_env(settings) {
                         self.paused_by_env = true;
+                        self.hide();
                         self.engine.clear();
                         self.clear_surface();
-                        self.hide();
                         return false;
                     }
                 }
@@ -529,6 +656,13 @@ impl CursorOverlay {
                 // fullscreen surface appears during Snipping Tool or window captures.
                 self.render_surface(settings);
                 if !self.visible {
+                    if should_pause_env(settings)
+                        || capture_cooldown_active(now, self.capture_cooldown_until)
+                    {
+                        self.paused_by_env = true;
+                        self.hide();
+                        return false;
+                    }
                     self.position_window(settings.scope);
                 }
                 self.fast_mode = true;
@@ -677,6 +811,45 @@ fn window_class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..len as usize])
 }
 
+fn set_window_cloaked(hwnd: HWND, cloak: bool) {
+    if hwnd.is_invalid() {
+        return;
+    }
+    let val = BOOL::from(cloak);
+    // SAFETY: `val` is a valid `BOOL` matching `DWMWA_CLOAK`.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            (&raw const val).cast::<c_void>(),
+            std::mem::size_of::<BOOL>() as u32,
+        );
+    }
+}
+
+fn current_capture_hotkey(was_snapshot_down: &mut bool) -> CaptureTrigger {
+    // SAFETY: Read-only Win32 async key-state checks (no global keyboard hook).
+    unsafe {
+        let snap_state = GetAsyncKeyState(VK_SNAPSHOT.0 as i32) as u16;
+        let snap_down = (snap_state & 0x8000) != 0;
+        let snap_latched = (snap_state & 0x0001) != 0;
+        let win_down = ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16) & 0x8000 != 0)
+            || ((GetAsyncKeyState(VK_RWIN.0 as i32) as u16) & 0x8000 != 0);
+        let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16) & 0x8000 != 0;
+        let s_down = (GetAsyncKeyState(VK_S.0 as i32) as u16) & 0x8000 != 0;
+        let trigger = evaluate_capture_hotkey(
+            win_down,
+            shift_down,
+            s_down,
+            snap_down,
+            *was_snapshot_down,
+            snap_latched,
+        );
+        *was_snapshot_down = snap_down;
+        trigger
+    }
+}
+
 fn should_pause_env(settings: &CursorSettings) -> bool {
     is_snipping_overlay_active()
         || (settings.pause_on_fullscreen && is_fullscreen_app_active())
@@ -696,6 +869,7 @@ fn is_capture_overlay_window(
     covers_monitor: bool,
     has_caption: bool,
     has_editor_chrome: bool,
+    is_zoomed: bool,
 ) -> bool {
     if matches!(
         class_name,
@@ -713,13 +887,20 @@ fn is_capture_overlay_window(
     if proc_name.eq_ignore_ascii_case("ScreenClippingHost.exe") {
         return true;
     }
+    if proc_name.eq_ignore_ascii_case("ShellExperienceHost.exe") {
+        return covers_monitor && !has_caption && !has_editor_chrome;
+    }
     if proc_name.eq_ignore_ascii_case("SnippingTool.exe") {
+        // Fullscreen un-maximized capture overlays (even with WinUI chrome flags) must pause.
+        if covers_monitor && !(is_zoomed && (has_caption || has_editor_chrome)) {
+            return true;
+        }
         // Post-snip / normal resizable Snipping Tool editor windows have caption or sizing/minmax
-        // chrome; PrtSc toolbars and capture overlays are borderless or fullscreen-uncaptioned.
+        // chrome; PrtSc toolbars and capture popups are borderless and non-resizable.
         if has_caption || has_editor_chrome {
             return false;
         }
-        return covers_monitor || !has_caption;
+        return true;
     }
     false
 }
@@ -766,31 +947,32 @@ fn window_process_filename(hwnd: HWND) -> Option<String> {
     }
 }
 
-fn is_hwnd_capture_overlay(hwnd: HWND) -> bool {
+fn describe_if_capture_overlay(hwnd: HWND) -> Option<String> {
     if hwnd.is_invalid() {
-        return false;
+        return None;
     }
     // SAFETY: Read-only window visibility, cloak, class, process, and bounds checks.
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() || is_window_cloaked(hwnd) {
-            return false;
+            return None;
         }
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &raw mut rect).is_err()
             || rect.right <= rect.left
             || rect.bottom <= rect.top
         {
-            return false;
+            return None;
         }
         let cls = window_class_name(hwnd);
         if cls == "NivoxCursorOverlay" || is_desktop_shell_class(&cls) {
-            return false;
+            return None;
         }
         let proc_name = window_process_filename(hwnd);
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let has_caption = (style & WS_CAPTION.0 as isize) == WS_CAPTION.0 as isize;
         let editor_mask = (WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0) as isize;
         let has_editor_chrome = (style & editor_mask) != 0;
+        let is_zoomed = IsZoomed(hwnd).as_bool();
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -801,14 +983,29 @@ fn is_hwnd_capture_overlay(hwnd: HWND) -> bool {
             && rect.top <= mi.rcMonitor.top
             && rect.right >= mi.rcMonitor.right
             && rect.bottom >= mi.rcMonitor.bottom;
-        is_capture_overlay_window(
+        if is_capture_overlay_window(
             &cls,
             proc_name.as_deref(),
             covers_monitor,
             has_caption,
             has_editor_chrome,
-        )
+            is_zoomed,
+        ) {
+            Some(format!(
+                "proc={} class={} style=0x{:08X} full={}",
+                proc_name.as_deref().unwrap_or("<unknown>"),
+                cls,
+                style as u32,
+                covers_monitor
+            ))
+        } else {
+            None
+        }
     }
+}
+
+fn is_hwnd_capture_overlay(hwnd: HWND) -> bool {
+    describe_if_capture_overlay(hwnd).is_some()
 }
 
 fn is_foreground_capture_window() -> bool {
@@ -817,16 +1014,18 @@ fn is_foreground_capture_window() -> bool {
     is_hwnd_capture_overlay(fg)
 }
 
-fn is_snipping_overlay_active() -> bool {
-    if is_foreground_capture_window() {
-        return true;
+fn find_active_capture_window_desc() -> Option<String> {
+    // SAFETY: Read-only query of foreground window handle.
+    let fg = unsafe { GetForegroundWindow() };
+    if let Some(desc) = describe_if_capture_overlay(fg) {
+        return Some(desc);
     }
-    let mut found = false;
+    let mut found: Option<String> = None;
     unsafe extern "system" fn enum_capture_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        if is_hwnd_capture_overlay(hwnd) {
-            // SAFETY: `lparam` points to stack-owned `bool` for the duration of `EnumWindows`.
+        if let Some(desc) = describe_if_capture_overlay(hwnd) {
+            // SAFETY: `lparam` points to stack-owned `Option<String>` for `EnumWindows`.
             unsafe {
-                *(lparam.0 as *mut bool) = true;
+                *(lparam.0 as *mut Option<String>) = Some(desc);
             }
             return BOOL(0);
         }
@@ -837,6 +1036,10 @@ fn is_snipping_overlay_active() -> bool {
         let _ = EnumWindows(Some(enum_capture_proc), LPARAM((&raw mut found) as isize));
     }
     found
+}
+
+fn is_snipping_overlay_active() -> bool {
+    find_active_capture_window_desc().is_some()
 }
 
 fn is_desktop_foreground() -> bool {
@@ -927,17 +1130,54 @@ mod tests {
     }
 
     #[test]
+    fn capture_hotkey_prehides_on_win_shift_and_ignores_normal_s_typing() {
+        // Normal typing ('s', Shift+S, Win+S) must never suppress cursor effects.
+        assert_eq!(
+            evaluate_capture_hotkey(false, false, true, false, false, false),
+            CaptureTrigger::None
+        );
+        assert_eq!(
+            evaluate_capture_hotkey(false, true, true, false, false, false),
+            CaptureTrigger::None
+        );
+        assert_eq!(
+            evaluate_capture_hotkey(true, false, true, false, false, false),
+            CaptureTrigger::None
+        );
+        // Holding Win+Shift starts short pre-hide; adding S upgrades to Win+Shift+S cooldown.
+        assert_eq!(
+            evaluate_capture_hotkey(true, true, false, false, false, false),
+            CaptureTrigger::WinShiftPreHide
+        );
+        assert_eq!(
+            evaluate_capture_hotkey(true, true, true, false, false, false),
+            CaptureTrigger::WinShiftS
+        );
+        // VK_SNAPSHOT (rising edge or latched tap bit) triggers PrintScreen cooldown.
+        assert_eq!(
+            evaluate_capture_hotkey(false, false, false, true, false, false),
+            CaptureTrigger::PrintScreen
+        );
+        assert_eq!(
+            evaluate_capture_hotkey(false, false, false, false, false, true),
+            CaptureTrigger::PrintScreen
+        );
+    }
+
+    #[test]
     fn capture_overlay_detection_matches_snipping_hosts_without_false_positives() {
         assert!(is_capture_overlay_window(
             "Windows.UI.Core.CoreWindow",
             Some("ScreenClippingHost.exe"),
             true,
             false,
+            false,
             false
         ));
         assert!(is_capture_overlay_window(
             "Microsoft-Windows-SnipperToolbar",
             Some("SnippingTool.exe"),
+            false,
             false,
             false,
             false
@@ -947,12 +1187,24 @@ mod tests {
             Some("SnippingTool.exe"),
             true,
             false,
+            false,
             false
         ));
+        // Fullscreen SnippingTool capture overlay matches even if WinUI caption/chrome flags appear.
         assert!(is_capture_overlay_window(
             "ApplicationFrameWindow",
             Some("SnippingTool.exe"),
             true,
+            true,
+            true,
+            false
+        ));
+        // Windows 10 fullscreen ShellExperienceHost snipping host.
+        assert!(is_capture_overlay_window(
+            "Windows.UI.Core.CoreWindow",
+            Some("ShellExperienceHost.exe"),
+            true,
+            false,
             false,
             false
         ));
@@ -960,6 +1212,7 @@ mod tests {
         assert!(is_capture_overlay_window(
             "WinUIDesktopWin32WindowClass",
             Some("SnippingTool.exe"),
+            false,
             false,
             false,
             false
@@ -970,19 +1223,22 @@ mod tests {
             Some("SnippingTool.exe"),
             false,
             true,
-            true
+            true,
+            false
         ));
         assert!(!is_capture_overlay_window(
             "WinUIDesktopWin32WindowClass",
             Some("SnippingTool.exe"),
             false,
             false,
-            true
+            true,
+            false
         ));
         // Maximized Snipping Tool editor window should not suppress cursor effects.
         assert!(!is_capture_overlay_window(
             "WinUIDesktopWin32WindowClass",
             Some("SnippingTool.exe"),
+            true,
             true,
             true,
             true
@@ -993,12 +1249,14 @@ mod tests {
             Some("explorer.exe"),
             false,
             true,
-            true
+            true,
+            false
         ));
         assert!(!is_capture_overlay_window(
             "Progman",
             Some("explorer.exe"),
             true,
+            false,
             false,
             false
         ));

@@ -1022,12 +1022,10 @@ impl Daemon {
                 .div_ceil(1000))
             .min(u128::from(u32::MAX - 1)) as u32
         });
-        if let Some(ov) = &self.cursor_overlay {
-            if ov.is_fast_mode() {
-                ms = ms.min(16);
-            } else if self.config.cursor.effect != nivox_shared::CursorEffectKind::None {
-                ms = ms.min(120);
-            }
+        if let Some(ov) = &self.cursor_overlay
+            && self.config.cursor.effect != nivox_shared::CursorEffectKind::None
+        {
+            ms = ms.min(ov.poll_wait_ms());
         }
         ms
     }

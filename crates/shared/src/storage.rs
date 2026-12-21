@@ -550,7 +550,7 @@ pub fn collect_unreferenced_proxy_paths(
         };
         for bounds in PROXY_BOUNDS {
             let Some((proxy, _, _)) = crate::playback_cache::proxy_path_in(
-                &cache_root,
+                &cache_canon,
                 src,
                 [removed.width, removed.height],
                 bounds,
@@ -573,13 +573,16 @@ pub fn collect_unreferenced_proxy_paths(
                     && other.path.as_deref().is_some_and(|op| {
                         PROXY_BOUNDS.iter().any(|ob| {
                             crate::playback_cache::proxy_path_in(
-                                &cache_root,
+                                &cache_canon,
                                 op,
                                 [other.width, other.height],
                                 *ob,
                             )
                             .is_some_and(|(other_proxy, _, _)| {
-                                paths_eq_case_insensitive(&other_proxy, &proxy_canon)
+                                let other_canon = fs::canonicalize(&other_proxy)
+                                    .map(|p| regular_path(&p))
+                                    .unwrap_or(other_proxy);
+                                paths_eq_case_insensitive(&other_canon, &proxy_canon)
                             })
                         })
                     })
@@ -642,21 +645,36 @@ mod tests {
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
+    fn lock_env() -> std::sync::MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     struct EnvGuard {
-        cfg_dir: Option<std::ffi::OsString>,
-        wall_dir: Option<std::ffi::OsString>,
+        vars: Vec<(&'static str, Option<std::ffi::OsString>)>,
     }
 
     impl EnvGuard {
         fn enter(cfg: &Path, wall: &Path) -> Self {
-            let cfg_dir = std::env::var_os("NIVOX_CONFIG_DIR");
-            let wall_dir = std::env::var_os("NIVOX_WALLPAPERS_DIR");
-            // SAFETY: Protected across tests by `ENV_LOCK`.
-            unsafe {
-                std::env::set_var("NIVOX_CONFIG_DIR", cfg);
-                std::env::set_var("NIVOX_WALLPAPERS_DIR", wall);
+            Self::with_overrides(&[
+                ("NIVOX_CONFIG_DIR", Some(cfg.as_os_str())),
+                ("NIVOX_WALLPAPERS_DIR", Some(wall.as_os_str())),
+                ("NIVOX_PLAYBACK_CACHE_DIR", None),
+            ])
+        }
+
+        fn with_overrides(overrides: &[(&'static str, Option<&std::ffi::OsStr>)]) -> Self {
+            let mut vars = Vec::with_capacity(overrides.len());
+            for (key, val) in overrides {
+                vars.push((*key, std::env::var_os(key)));
+                // SAFETY: Protected across tests by `ENV_LOCK`.
+                unsafe {
+                    match val {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
+                }
             }
-            Self { cfg_dir, wall_dir }
+            Self { vars }
         }
     }
 
@@ -664,13 +682,11 @@ mod tests {
         fn drop(&mut self) {
             // SAFETY: Protected across tests by `ENV_LOCK`.
             unsafe {
-                match &self.cfg_dir {
-                    Some(v) => std::env::set_var("NIVOX_CONFIG_DIR", v),
-                    None => std::env::remove_var("NIVOX_CONFIG_DIR"),
-                }
-                match &self.wall_dir {
-                    Some(v) => std::env::set_var("NIVOX_WALLPAPERS_DIR", v),
-                    None => std::env::remove_var("NIVOX_WALLPAPERS_DIR"),
+                for (key, prev) in self.vars.iter().rev() {
+                    match prev {
+                        Some(v) => std::env::set_var(key, v),
+                        None => std::env::remove_var(key),
+                    }
                 }
             }
         }
@@ -678,7 +694,7 @@ mod tests {
 
     #[test]
     fn auto_copy_creates_unique_folders_and_survives_source_delete() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = lock_env();
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join("cfg");
         let managed = tmp.path().join("managed_walls");
@@ -708,7 +724,7 @@ mod tests {
 
     #[test]
     fn copy_folder_preserves_nivox_assets_and_nested_files() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = lock_env();
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join("cfg");
         let managed = tmp.path().join("managed_walls");
@@ -735,7 +751,7 @@ mod tests {
 
     #[test]
     fn delete_removes_managed_folder_and_playback_cache_proxy() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = lock_env();
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join("cfg");
         let managed = tmp.path().join("managed_walls");
@@ -776,7 +792,7 @@ mod tests {
 
     #[test]
     fn delete_guard_refuses_external_and_traversal_paths() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = lock_env();
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join("cfg");
         let managed = tmp.path().join("managed_walls");
@@ -801,7 +817,7 @@ mod tests {
 
     #[test]
     fn delete_skips_shared_reference_files() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = lock_env();
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join("cfg");
         let managed = tmp.path().join("managed_walls");
@@ -848,7 +864,7 @@ mod tests {
 
     #[test]
     fn copy_hlsl_copies_optional_sibling_spv() {
-        let _lock = ENV_LOCK.lock().unwrap();
+        let _lock = lock_env();
         let tmp = tempfile::tempdir().unwrap();
         let cfg = tmp.path().join("cfg");
         let managed = tmp.path().join("managed_walls");
@@ -875,35 +891,66 @@ mod tests {
 
     #[test]
     fn playback_cache_prefers_localappdata_when_no_config_override() {
-        let _lock = ENV_LOCK.lock().unwrap();
-        let prev_cache = std::env::var_os("NIVOX_PLAYBACK_CACHE_DIR");
-        let prev_cfg = std::env::var_os("NIVOX_CONFIG_DIR");
-        let prev_local = std::env::var_os("LOCALAPPDATA");
-        // SAFETY: Protected by `ENV_LOCK`.
-        unsafe {
-            std::env::remove_var("NIVOX_PLAYBACK_CACHE_DIR");
-            std::env::remove_var("NIVOX_CONFIG_DIR");
-            std::env::set_var("LOCALAPPDATA", r"C:\Users\Test\AppData\Local");
-        }
+        let _lock = lock_env();
+        let _env = EnvGuard::with_overrides(&[
+            ("NIVOX_PLAYBACK_CACHE_DIR", None),
+            ("NIVOX_CONFIG_DIR", None),
+            (
+                "LOCALAPPDATA",
+                Some(std::ffi::OsStr::new(r"C:\Users\Test\AppData\Local")),
+            ),
+        ]);
         let resolved = playback_cache_dir().unwrap();
         assert_eq!(
             resolved,
             PathBuf::from(r"C:\Users\Test\AppData\Local\Nivox\playback-cache")
         );
-        // SAFETY: Restores previous env vars under `ENV_LOCK`.
-        unsafe {
-            match prev_cache {
-                Some(v) => std::env::set_var("NIVOX_PLAYBACK_CACHE_DIR", v),
-                None => std::env::remove_var("NIVOX_PLAYBACK_CACHE_DIR"),
-            }
-            match prev_cfg {
-                Some(v) => std::env::set_var("NIVOX_CONFIG_DIR", v),
-                None => std::env::remove_var("NIVOX_CONFIG_DIR"),
-            }
-            match prev_local {
-                Some(v) => std::env::set_var("LOCALAPPDATA", v),
-                None => std::env::remove_var("LOCALAPPDATA"),
-            }
-        }
+    }
+
+    #[test]
+    fn collect_proxies_handles_non_canonical_cache_dir_aliases() {
+        let _lock = lock_env();
+        let tmp = tempfile::tempdir().unwrap();
+        let sub = tmp.path().join("sub");
+        let cfg_real = tmp.path().join("cfg");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&cfg_real).unwrap();
+        let non_canon_cfg = sub.join("..").join("cfg");
+        let managed = tmp.path().join("managed_walls");
+        let _env = EnvGuard::enter(&non_canon_cfg, &managed);
+
+        let src = tmp.path().join("shared.mp4");
+        fs::write(&src, b"shared-video-bytes").unwrap();
+        let copy = copy_to_managed(&src).unwrap();
+
+        let remaining = vec![Wallpaper {
+            id: "other-id".into(),
+            title: "Shared Copy".into(),
+            kind: Kind::Mp4,
+            path: Some(copy.entry_path.clone()),
+            favorite: false,
+            width: 3840,
+            height: 2160,
+            fps: Some(30.0),
+            thumbnail: None,
+        }];
+        let removed_item = Wallpaper {
+            id: copy.id.clone(),
+            title: "Shared".into(),
+            kind: Kind::Mp4,
+            path: Some(copy.entry_path.clone()),
+            favorite: false,
+            width: 3840,
+            height: 2160,
+            fps: Some(30.0),
+            thumbnail: None,
+        };
+        let (proxy_path, _, _) =
+            crate::playback_cache::proxy_path(&copy.entry_path, [3840, 2160], [1920, 1080])
+                .unwrap();
+        fs::create_dir_all(proxy_path.parent().unwrap()).unwrap();
+        fs::write(&proxy_path, b"proxy").unwrap();
+
+        assert!(collect_unreferenced_proxy_paths(&removed_item, &remaining).is_empty());
     }
 }
