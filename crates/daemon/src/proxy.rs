@@ -3,6 +3,10 @@ use std::{
     os::windows::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -25,6 +29,7 @@ pub(crate) struct Job {
     pub width: u32,
     pub height: u32,
     pub fps: f32,
+    pub cancelled: Arc<AtomicBool>,
 }
 
 pub(crate) struct Plan {
@@ -67,6 +72,7 @@ pub(crate) fn plan(
         width,
         height,
         fps,
+        cancelled: Arc::new(AtomicBool::new(false)),
     };
     let ready = fs::metadata(&cache)
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() > MIN_CACHE_BYTES);
@@ -76,11 +82,14 @@ pub(crate) fn plan(
     })
 }
 
-pub(crate) fn build(job: &Job) -> Result<()> {
+pub(crate) fn build(job: &Job) -> Result<bool> {
+    if job.cancelled.load(Ordering::Acquire) {
+        return Ok(false);
+    }
     if fs::metadata(&job.cache)
         .is_ok_and(|metadata| metadata.is_file() && metadata.len() > MIN_CACHE_BYTES)
     {
-        return Ok(());
+        return Ok(true);
     }
     let _runtime = MediaRuntime::start().context("Initialize Media Foundation proxy worker")?;
     let directory = job
@@ -99,11 +108,14 @@ pub(crate) fn build(job: &Job) -> Result<()> {
         .context("Proxy cache name is not valid Unicode")?;
     let temporary = directory.join(format!("{stem}.partial-{}-{nonce}.mp4", std::process::id()));
 
-    let result = (|| {
+    let result = (|| -> Result<bool> {
         let mf_result = encode(job, &temporary)
             .and_then(|()| verify_temporary_proxy(&temporary, (job.width, job.height)));
         if let Err(mf_err) = mf_result {
             let _ = fs::remove_file(&temporary);
+            if job.cancelled.load(Ordering::Acquire) {
+                return Ok(false);
+            }
             if let Some(ffmpeg) = find_ffmpeg() {
                 encode_with_ffmpeg(&ffmpeg, job, &temporary).with_context(|| {
                     format!("Media Foundation failed ({mf_err:#}); ffmpeg fallback also failed")
@@ -113,17 +125,33 @@ pub(crate) fn build(job: &Job) -> Result<()> {
                 return Err(mf_err);
             }
         }
-        if job.cache.exists() {
-            fs::remove_file(&job.cache).context("Remove an incomplete cached proxy")?;
-        }
-        fs::rename(&temporary, &job.cache).context("Install the verified playback proxy")?;
-        Ok(())
+        finalize_temporary_proxy(&temporary, &job.cache, &job.cancelled)
     })();
 
-    if result.is_err() {
+    if !matches!(result, Ok(true)) {
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+fn finalize_temporary_proxy(
+    temporary: &Path,
+    cache: &Path,
+    cancelled: &AtomicBool,
+) -> Result<bool> {
+    if cancelled.load(Ordering::Acquire) {
+        let _ = fs::remove_file(temporary);
+        return Ok(false);
+    }
+    if cache.exists() {
+        fs::remove_file(cache).context("Remove an incomplete cached proxy")?;
+    }
+    if cancelled.load(Ordering::Acquire) {
+        let _ = fs::remove_file(temporary);
+        return Ok(false);
+    }
+    fs::rename(temporary, cache).context("Install the verified playback proxy")?;
+    Ok(true)
 }
 
 fn verify_temporary_proxy(temporary: &Path, expected: (u32, u32)) -> Result<()> {
@@ -362,5 +390,32 @@ fn wait_for_encoding(session: &IMFMediaSession) -> Result<()> {
             }
             bail!("Media Foundation closed the transcode session before encoding finished.");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_before_rename_aborts_install_and_removes_temporary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let temp_file = tmp.path().join("abc.partial-1-2.mp4");
+        let cache_file = tmp.path().join("abc-1920x1080.mp4");
+        fs::write(&temp_file, vec![1u8; 2048]).unwrap();
+
+        let cancelled = AtomicBool::new(true);
+        let installed = finalize_temporary_proxy(&temp_file, &cache_file, &cancelled).unwrap();
+        assert!(!installed);
+        assert!(!temp_file.exists());
+        assert!(!cache_file.exists());
+
+        // When not cancelled, atomic rename promotes the file cleanly.
+        fs::write(&temp_file, vec![2u8; 2048]).unwrap();
+        let active = AtomicBool::new(false);
+        let installed = finalize_temporary_proxy(&temp_file, &cache_file, &active).unwrap();
+        assert!(installed);
+        assert!(!temp_file.exists());
+        assert!(cache_file.is_file());
     }
 }

@@ -12,8 +12,8 @@ body:
     id: version
     attributes:
       label: Nivox Wallpaper Version
-      description: Version shown in the Studio window or release download (e.g., v0.1.8).
-      placeholder: "v0.1.8"
+      description: Version shown in the Studio window or release download (e.g., v0.1.9).
+      placeholder: "v0.1.9"
     validations:
       required: true
 

@@ -191,8 +191,37 @@ fn current_user_sid() -> anyhow::Result<String> {
     Ok(sid)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ScheduledTaskState {
+    Missing,
+    Enabled,
+    Disabled,
+}
+
+fn parse_task_xml_enabled(xml: &str) -> bool {
+    let compact: String = xml.chars().filter(|c| !c.is_whitespace()).collect();
+    !compact
+        .to_ascii_lowercase()
+        .contains("<enabled>false</enabled>")
+}
+
+fn scheduled_task_state() -> ScheduledTaskState {
+    let Ok(output) = task_command(["/Query", "/TN", TASK_NAME, "/XML"]) else {
+        return ScheduledTaskState::Missing;
+    };
+    if !output.status.success() {
+        return ScheduledTaskState::Missing;
+    }
+    let xml = String::from_utf8_lossy(&output.stdout);
+    if parse_task_xml_enabled(&xml) {
+        ScheduledTaskState::Enabled
+    } else {
+        ScheduledTaskState::Disabled
+    }
+}
+
 fn task_exists() -> bool {
-    task_command(["/Query", "/TN", TASK_NAME]).is_ok_and(|output| output.status.success())
+    scheduled_task_state() != ScheduledTaskState::Missing
 }
 
 fn has_run_startup_value(name: windows::core::PCWSTR) -> bool {
@@ -291,17 +320,17 @@ pub fn startup_enabled() -> bool {
     if cfg!(test) {
         return false;
     }
-    task_exists() || has_run_startup_value(APP_NAME)
+    scheduled_task_state() == ScheduledTaskState::Enabled || has_run_startup_value(APP_NAME)
 }
 
 /// Returns `true` when daemon startup should automatically register or refresh
-/// Windows auto-start without overriding an explicit user `false` or polluting
-/// local Cargo `target\debug\` / test binaries.
+/// Windows auto-start without overriding an explicit user `false` or disabled Task Scheduler
+/// entry, and without polluting local Cargo `target\debug\` / test binaries.
 pub fn should_auto_register_startup(exe: &Path, start_with_windows: bool) -> bool {
-    if cfg!(test) || !start_with_windows {
+    if cfg!(test) || !start_with_windows || is_dev_or_test_exe(exe) {
         return false;
     }
-    !is_dev_or_test_exe(exe)
+    scheduled_task_state() != ScheduledTaskState::Disabled
 }
 
 fn is_dev_or_test_exe(exe: &Path) -> bool {
@@ -329,6 +358,14 @@ pub fn set_startup(exe: Option<&Path>) -> anyhow::Result<()> {
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
             "Startup target must be an executable"
         );
+        if is_dev_or_test_exe(&validated_exe) {
+            let msg = format!(
+                "Manual startup registration targets a dev/target executable: {}",
+                validated_exe.display()
+            );
+            crate::append_log("daemon.log", "WARN", &msg);
+            eprintln!("WARNING: {msg}");
+        }
         match register_scheduled_task(&validated_exe) {
             Ok(()) => {
                 delete_startup_value(LEGACY_APP_NAME)?;
@@ -412,5 +449,19 @@ mod tests {
         assert!(!should_auto_register_startup(installed, false));
         assert!(set_startup(Some(installed)).is_ok());
         assert!(set_startup(None).is_ok());
+    }
+
+    #[test]
+    fn parse_task_xml_respects_disabled_tasks() {
+        assert!(parse_task_xml_enabled(
+            "<Task><Settings><Enabled>true</Enabled></Settings></Task>"
+        ));
+        assert!(parse_task_xml_enabled("<Task><Settings></Settings></Task>"));
+        assert!(!parse_task_xml_enabled(
+            "<Task><Settings><Enabled>false</Enabled></Settings></Task>"
+        ));
+        assert!(!parse_task_xml_enabled(
+            "<Task><Settings><Enabled>\n  FALSE \n</Enabled></Settings></Task>"
+        ));
     }
 }

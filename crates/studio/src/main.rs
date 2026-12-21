@@ -634,6 +634,7 @@ enum UpdateEvent {
     ReadyToInstall {
         version: String,
         installer_path: PathBuf,
+        expected_sha256: String,
     },
     UpToDate {
         manual: bool,
@@ -659,7 +660,7 @@ struct Studio {
     importing: bool,
     notice: Option<(String, bool, Instant)>,
     dialog: Option<Dialog>,
-    previews: HashMap<String, Arc<[u8]>>,
+    previews: HashMap<String, (Option<PathBuf>, Arc<[u8]>)>,
     live: Option<live_preview::Preview>,
     cursor_preview: cursor_preview::CursorPreview,
     customise_id: Option<String>,
@@ -679,7 +680,7 @@ struct Studio {
     auto_check_sent: bool,
     remote_flags: diagnostics::RemoteFlags,
     started_at: Instant,
-    pending_install: Option<(String, PathBuf, Instant)>,
+    pending_install: Option<(String, PathBuf, String, Instant)>,
     volume: u8,
     gain: f32,
     speed: f32,
@@ -950,15 +951,25 @@ impl Studio {
     fn preview(&mut self, ui: &Ui, r: Rect, item: &Wallpaper, radius: egui::CornerRadius) {
         ui.painter()
             .rect_filled(r, radius, Color32::from_rgb(28, 22, 47));
-        let bytes = self.previews.entry(item.id.clone()).or_insert_with(|| {
-            item.thumbnail
+        let needs_reload = self
+            .previews
+            .get(&item.id)
+            .is_none_or(|(cached_thumb, _)| cached_thumb != &item.thumbnail);
+        if needs_reload {
+            ui.ctx()
+                .forget_image(&format!("bytes://nivox-preview-{}.png", item.id));
+            let loaded = item
+                .thumbnail
                 .as_deref()
                 .and_then(validate_thumbnail_path)
                 .filter(|path| fs::metadata(path).is_ok_and(|meta| meta.len() <= 10 * 1024 * 1024))
                 .and_then(|path| fs::read(path).ok())
                 .map(Arc::<[u8]>::from)
-                .unwrap_or_default()
-        });
+                .unwrap_or_default();
+            self.previews
+                .insert(item.id.clone(), (item.thumbnail.clone(), loaded));
+        }
+        let bytes = &self.previews[&item.id].1;
         if !bytes.is_empty() {
             let ratio = r.width() / r.height();
             let source_ratio = if item.kind.shader() {
@@ -1129,11 +1140,13 @@ impl eframe::App for Studio {
                 UpdateEvent::ReadyToInstall {
                     version,
                     installer_path,
+                    expected_sha256,
                 } => {
                     self.update_state = UpdateState::Installing {
                         version: version.clone(),
                     };
-                    self.pending_install = Some((version, installer_path, Instant::now()));
+                    self.pending_install =
+                        Some((version, installer_path, expected_sha256, Instant::now()));
                     ctx.request_repaint_after(Duration::from_millis(50));
                 }
                 UpdateEvent::UpToDate { manual } => {
@@ -1164,7 +1177,9 @@ impl eframe::App for Studio {
                 }
             }
         }
-        if let Some((version, installer_path, queued_at)) = self.pending_install.clone() {
+        if let Some((version, installer_path, expected_sha256, queued_at)) =
+            self.pending_install.clone()
+        {
             if queued_at.elapsed() >= Duration::from_millis(180) {
                 self.pending_install = None;
                 append_log(
@@ -1172,7 +1187,7 @@ impl eframe::App for Studio {
                     "INFO",
                     &format!("Handing off to silent installer for v{version}"),
                 );
-                match updater::launch_silent_installer(&installer_path) {
+                match updater::launch_silent_installer(&installer_path, &expected_sha256) {
                     Ok(()) => {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -1437,6 +1452,7 @@ fn update_worker(
 
                 let mut last_report = Instant::now();
                 let mut last_bytes = 0u64;
+                let expected_sha256 = info.expected_sha256.clone();
                 let download_result = updater::download_and_verify(&info, |downloaded, total| {
                     if downloaded.saturating_sub(last_bytes) >= 128 * 1024
                         || last_report.elapsed() >= Duration::from_millis(120)
@@ -1467,6 +1483,7 @@ fn update_worker(
                         let _ = events.send(UpdateEvent::ReadyToInstall {
                             version: info.version,
                             installer_path,
+                            expected_sha256,
                         });
                     }
                     Err(error) => {

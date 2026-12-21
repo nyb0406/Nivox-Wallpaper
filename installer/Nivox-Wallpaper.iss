@@ -1,5 +1,5 @@
 #define AppName "Nivox Wallpaper"
-#define AppVersion "0.1.8"
+#define AppVersion "0.1.9"
 #define AppPublisher "Nayab"
 #define AppURL "https://github.com/nyb0406/Nivox-Wallpaper"
 
@@ -72,6 +72,8 @@ begin
   Result := WizardSilent() and (ExpandConstant('{param:RELAUNCHSTUDIO|0}') = '1');
 end;
 
+// Terminate only Nivox Wallpaper's own binaries (and WebView2/media child processes
+// via /T) during install, upgrade, or uninstall so locked files release cleanly.
 procedure StopRunningNivox();
 var
   ResultCode: Integer;

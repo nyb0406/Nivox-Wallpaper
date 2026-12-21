@@ -5,7 +5,7 @@
   "Preview": "preview.gif",
   "Desc": "A tiny cartoon kitten in its bed takes turns napping and waking up: awake, its eyes follow your cursor, and it purrs when you pet it.",
   "Author": "Nayab Kauser",
-  "License": "",
+  "License": "MIT",
   "Contact": "",
   "Type": 1,
   "FileName": "index.html",

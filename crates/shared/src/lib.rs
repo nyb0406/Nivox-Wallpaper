@@ -583,6 +583,8 @@ pub struct Wallpaper {
     pub height: u32,
     pub fps: Option<f32>,
     pub thumbnail: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_path: Option<PathBuf>,
 }
 
 impl Wallpaper {
@@ -783,16 +785,33 @@ impl Config {
     }
 
     pub fn load() -> Result<Self> {
-        let path = config_path()?;
-        Self::load_from_path(&path, startup_enabled, true)
+        let (config, _) = Self::load_with_clean_flag()?;
+        Ok(config)
     }
 
+    pub fn load_with_clean_flag() -> Result<(Self, bool)> {
+        let path = config_path()?;
+        Self::load_from_path_with_status(&path, startup_enabled, true)
+    }
+
+    #[cfg(test)]
     fn load_from_path(
         path: &Path,
         os_startup_enabled: impl FnOnce() -> bool,
         persist_on_change: bool,
     ) -> Result<Self> {
+        let (config, _) =
+            Self::load_from_path_with_status(path, os_startup_enabled, persist_on_change)?;
+        Ok(config)
+    }
+
+    fn load_from_path_with_status(
+        path: &Path,
+        os_startup_enabled: impl FnOnce() -> bool,
+        persist_on_change: bool,
+    ) -> Result<(Self, bool)> {
         let mut needs_startup_migration_save = false;
+        let mut loaded_cleanly = true;
         let mut config = match File::open(path) {
             Ok(file) => {
                 let over_limit = file
@@ -800,6 +819,7 @@ impl Config {
                     .is_ok_and(|meta| meta.len() > 16 * 1024 * 1024);
                 if over_limit {
                     let _ = fs::copy(path, path.with_extension("json.corrupt"));
+                    loaded_cleanly = false;
                     Self::default()
                 } else {
                     match serde_json::from_reader::<_, serde_json::Value>(file) {
@@ -818,6 +838,7 @@ impl Config {
                                 }
                                 Err(_) => {
                                     let _ = fs::copy(path, path.with_extension("json.corrupt"));
+                                    loaded_cleanly = false;
                                     Self::default()
                                 }
                             }
@@ -826,6 +847,7 @@ impl Config {
                             // A damaged settings file must never keep the daemon from
                             // starting; back it up and continue with defaults.
                             let _ = fs::copy(path, path.with_extension("json.corrupt"));
+                            loaded_cleanly = false;
                             Self::default()
                         }
                     }
@@ -840,7 +862,7 @@ impl Config {
         if changed && persist_on_change {
             config.save()?;
         }
-        Ok(config)
+        Ok((config, loaded_cleanly))
     }
 
     /// Normalize and validate persisted settings to guard against tampered or
@@ -910,6 +932,12 @@ impl Config {
                 && validate_thumbnail_path(thumb).is_none()
             {
                 item.thumbnail = None;
+                changed = true;
+            }
+            if let Some(proxy) = item.proxy_path.as_deref()
+                && !is_safe_syntactic_local_path(proxy)
+            {
+                item.proxy_path = None;
                 changed = true;
             }
             true
@@ -1697,6 +1725,7 @@ mod tests {
                     height: 1080,
                     fps: None,
                     thumbnail: None,
+                    proxy_path: None,
                 },
                 Wallpaper {
                     id: "good-1".into(),
@@ -1708,6 +1737,7 @@ mod tests {
                     height: 1080,
                     fps: Some(f32::NAN),
                     thumbnail: Some(PathBuf::from(r"C:\Windows\System32\evil.png")),
+                    proxy_path: None,
                 },
             ],
             ..Default::default()
@@ -1806,6 +1836,7 @@ mod tests {
             height: 1080,
             fps: Some(60.0),
             thumbnail: None,
+            proxy_path: None,
         });
         snap.telemetry.status = "Wallpaper playing".into();
         let report = build_support_report("0.1.3", Some(&snap));
@@ -1897,6 +1928,7 @@ mod tests {
             height: 1080,
             fps: None,
             thumbnail: None,
+            proxy_path: None,
         };
 
         // Fewer than 2 items -> None (no-op)

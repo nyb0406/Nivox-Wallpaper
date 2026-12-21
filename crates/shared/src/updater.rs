@@ -33,6 +33,7 @@ const MAX_INSTALLER_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_API_BYTES: usize = 512 * 1024;
 const RETRY_COOLDOWN_SECS: u64 = 15 * 60;
 const MAX_REDIRECTS: usize = 5;
+const TRUSTED_RELEASE_PREFIX: &str = "/nyb0406/Nivox-Wallpaper/releases/download/";
 const TRUSTED_HOSTS: [&str; 4] = [
     "api.github.com",
     "github.com",
@@ -132,35 +133,58 @@ pub fn is_installed_copy() -> bool {
 }
 
 pub fn is_trusted_github_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = host_port.split(':').next().unwrap_or("");
-    if host.is_empty() || host.contains('@') {
-        return false;
-    }
-    TRUSTED_HOSTS
-        .iter()
-        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+    parse_trusted_https_url(url).is_ok()
 }
 
-fn split_https_url(url: &str) -> Result<(String, u16, String)> {
-    if !is_trusted_github_url(url) {
-        bail!("Blocked untrusted update URL: {url}");
+pub fn is_trusted_release_asset_url(url: &str) -> bool {
+    let Ok((host, _, path)) = parse_trusted_https_url(url) else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("github.com") {
+        return path.starts_with(TRUSTED_RELEASE_PREFIX);
     }
+    if host.eq_ignore_ascii_case("api.github.com") {
+        return path.starts_with("/repos/nyb0406/Nivox-Wallpaper/");
+    }
+    true
+}
+
+fn parse_trusted_https_url(url: &str) -> Result<(String, u16, String)> {
     let rest = url
         .strip_prefix("https://")
         .context("Update URL must use HTTPS")?;
-    let (host_port, path_part) = match rest.split_once('/') {
-        Some((h, p)) => (h, format!("/{p}")),
+    let (authority, path_part) = match rest.find(['/', '?', '#']) {
+        Some(idx) => {
+            let (auth, tail) = rest.split_at(idx);
+            if tail.starts_with('/') {
+                (auth, tail.to_string())
+            } else {
+                (auth, format!("/{tail}"))
+            }
+        }
         None => (rest, "/".to_string()),
     };
-    let (host, port) = match host_port.split_once(':') {
-        Some((h, p)) => (h.to_string(), p.parse::<u16>().context("Invalid port")?),
-        None => (host_port.to_string(), 443),
+    if authority.is_empty() || authority.contains('@') {
+        bail!("Blocked untrusted update authority: {url}");
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((h, p)) => (h, p.parse::<u16>().context("Invalid port")?),
+        None => (authority, 443),
     };
-    Ok((host, port, path_part))
+    if host.is_empty() || port != 443 {
+        bail!("Blocked non-443 or empty host in update URL: {url}");
+    }
+    if !TRUSTED_HOSTS
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+    {
+        bail!("Blocked untrusted update host: {host}");
+    }
+    Ok((host.to_string(), port, path_part))
+}
+
+fn split_https_url(url: &str) -> Result<(String, u16, String)> {
+    parse_trusted_https_url(url)
 }
 
 pub fn parse_sha256sums(contents: &str, file_name: &str) -> Option<String> {
@@ -286,10 +310,10 @@ fn parse_release_candidate(body: &[u8], current: Version) -> Result<Option<Relea
     if installer.size < MIN_INSTALLER_BYTES || installer.size > MAX_INSTALLER_BYTES {
         bail!("Installer size out of expected bounds: {}", installer.size);
     }
-    if !is_trusted_github_url(&installer.browser_download_url)
-        || !is_trusted_github_url(&checksum.browser_download_url)
+    if !is_trusted_release_asset_url(&installer.browser_download_url)
+        || !is_trusted_release_asset_url(&checksum.browser_download_url)
     {
-        bail!("Release asset URL is outside trusted GitHub hosts");
+        bail!("Release asset URL is outside trusted repository release paths");
     }
     Ok(Some(ReleaseCandidate {
         version: remote,
@@ -332,7 +356,7 @@ pub fn download_and_verify(
     if !UPDATER_ENABLED {
         bail!("Self-updater is disabled in Nivox");
     }
-    if !is_trusted_github_url(&info.installer_url) {
+    if !is_trusted_release_asset_url(&info.installer_url) {
         bail!("Untrusted installer download URL");
     }
     let dir = updates_dir()?;
@@ -356,9 +380,14 @@ pub fn download_and_verify(
             .truncate(true)
             .open(&part_path)?;
         let expected_total = info.installer_size;
-        let written = stream_https_to_writer(&info.installer_url, &mut file, |done, total| {
-            on_progress(done, total.max(expected_total));
-        })?;
+        let written = stream_https_to_writer(
+            &info.installer_url,
+            &mut file,
+            MAX_INSTALLER_BYTES,
+            |done, total| {
+                on_progress(done, total.max(expected_total));
+            },
+        )?;
         file.sync_all()?;
         drop(file);
         if !(MIN_INSTALLER_BYTES..=MAX_INSTALLER_BYTES).contains(&written) {
@@ -394,8 +423,30 @@ pub fn verify_pe_and_sha256(path: &Path, expected_hex: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn launch_silent_installer(installer_path: &Path) -> Result<()> {
+fn verify_installer_ready(
+    installer_path: &Path,
+    expected_sha256: &str,
+    allowed_dir: &Path,
+) -> Result<PathBuf> {
+    if crate::storage::is_reparse_point(allowed_dir)
+        || crate::storage::is_reparse_point(installer_path)
+    {
+        bail!("Refusing installer update across symlink or junction");
+    }
+    let dir_canon = crate::regular_path(
+        &fs::canonicalize(allowed_dir).context("Canonicalize updates directory")?,
+    );
     let validated = crate::validate_local_file(installer_path, Some(MAX_INSTALLER_BYTES))?;
+    let parent_match = validated.parent().is_some_and(|parent| {
+        parent
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&dir_canon.to_string_lossy())
+    });
+    anyhow::ensure!(
+        parent_match,
+        "Refusing installer outside updates directory: {}",
+        validated.display()
+    );
     let name = validated
         .file_name()
         .and_then(|n| n.to_str())
@@ -404,6 +455,13 @@ pub fn launch_silent_installer(installer_path: &Path) -> Result<()> {
         name.starts_with("Nivox-Wallpaper-Setup-") && name.ends_with(".exe"),
         "Unexpected updater executable name"
     );
+    verify_pe_and_sha256(&validated, expected_sha256)?;
+    Ok(validated)
+}
+
+pub fn launch_silent_installer(installer_path: &Path, expected_sha256: &str) -> Result<()> {
+    let dir = updates_dir()?;
+    let validated = verify_installer_ready(installer_path, expected_sha256, &dir)?;
     Command::new(&validated)
         .args([
             "/VERYSILENT",
@@ -578,18 +636,43 @@ fn query_status_and_location(
 
 fn fetch_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    stream_https_to_writer(url, &mut out, |done, _| {
+    stream_https_to_writer(url, &mut out, max_bytes as u64, |done, _| {
         let _ = done;
     })?;
-    if out.len() > max_bytes {
-        bail!("Response exceeded {max_bytes} byte limit");
-    }
     Ok(out)
+}
+
+fn read_http_stream_capped<W: Write>(
+    content_length: u64,
+    max_bytes: u64,
+    writer: &mut W,
+    mut on_progress: impl FnMut(u64, u64),
+    mut read_chunk: impl FnMut(&mut [u8]) -> Result<usize>,
+) -> Result<u64> {
+    if content_length > max_bytes {
+        bail!("Download size ({content_length} bytes) exceeds {max_bytes} byte limit");
+    }
+    let mut total_read = 0u64;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let bytes_read = read_chunk(&mut buf)?;
+        if bytes_read == 0 {
+            break;
+        }
+        total_read = total_read.saturating_add(bytes_read as u64);
+        if total_read > max_bytes {
+            bail!("Download exceeded {max_bytes} byte limit");
+        }
+        writer.write_all(&buf[..bytes_read])?;
+        on_progress(total_read, content_length);
+    }
+    Ok(total_read)
 }
 
 fn stream_https_to_writer<W: Write>(
     url: &str,
     writer: &mut W,
+    max_bytes: u64,
     mut on_progress: impl FnMut(u64, u64),
 ) -> Result<u64> {
     let agent = wide_null(&format!("Nivox Wallpaper/{CURRENT_VERSION}"));
@@ -671,34 +754,25 @@ fn stream_https_to_writer<W: Write>(
         if status != 200 {
             bail!("GitHub returned HTTP {status}");
         }
-        if content_length > MAX_INSTALLER_BYTES {
-            bail!("Download size ({content_length} bytes) exceeds limit");
-        }
-
-        let mut total_read = 0u64;
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let mut bytes_read = 0u32;
-            // SAFETY: Request handle is live and buffer is writable up to buf.len().
-            unsafe {
-                WinHttpReadData(
-                    request.0,
-                    buf.as_mut_ptr().cast(),
-                    buf.len() as u32,
-                    &mut bytes_read,
-                )?;
-            }
-            if bytes_read == 0 {
-                break;
-            }
-            total_read = total_read.saturating_add(u64::from(bytes_read));
-            if total_read > MAX_INSTALLER_BYTES {
-                bail!("Download exceeded {MAX_INSTALLER_BYTES} byte limit");
-            }
-            writer.write_all(&buf[..bytes_read as usize])?;
-            on_progress(total_read, content_length);
-        }
-        return Ok(total_read);
+        return read_http_stream_capped(
+            content_length,
+            max_bytes,
+            writer,
+            &mut on_progress,
+            |buf| {
+                let mut bytes_read = 0u32;
+                // SAFETY: Request handle is live and buffer is writable up to buf.len().
+                unsafe {
+                    WinHttpReadData(
+                        request.0,
+                        buf.as_mut_ptr().cast(),
+                        buf.len() as u32,
+                        &mut bytes_read,
+                    )?;
+                }
+                Ok(bytes_read as usize)
+            },
+        );
     }
     bail!("Too many redirects while contacting GitHub")
 }
@@ -721,10 +795,14 @@ mod tests {
 
     #[test]
     fn parse_sha256sums_extracts_installer_digest() {
-        let body = "deadbeef *Other.zip\n8A8435C8CF90CFA7CF94A515A2BCEEBEF31CA1E2087FF5B9764B21EA41DD4112 *Nivox-Wallpaper-Setup.exe\n";
+        let body = "8A8435C8CF90CFA7CF94A515A2BCEEBEF31CA1E2087FF5B9764B21EA41DD4112 *Nivox-Wallpaper-Setup.exe\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef *Nivox-Wallpaper-v0.1.9-win64.zip\n";
         assert_eq!(
             parse_sha256sums(body, INSTALLER_ASSET_NAME).as_deref(),
             Some("8a8435c8cf90cfa7cf94a515a2bceebef31ca1e2087ff5b9764b21ea41dd4112")
+        );
+        assert_eq!(
+            parse_sha256sums(body, "Nivox-Wallpaper-v0.1.9-win64.zip").as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
         );
         assert_eq!(
             parse_sha256sums("deadbeef *Nivox-Wallpaper-Setup.exe", INSTALLER_ASSET_NAME),
@@ -757,6 +835,61 @@ mod tests {
         assert!(!is_trusted_github_url(
             "https://github.com@evil.com/Nivox-Wallpaper-Setup.exe"
         ));
+        assert!(!is_trusted_github_url(
+            "https://api.github.com:8443/repos/nyb0406/Nivox-Wallpaper/releases/latest"
+        ));
+        assert!(is_trusted_github_url(
+            "https://api.github.com:443/repos/nyb0406/Nivox-Wallpaper/releases/latest"
+        ));
+        assert!(is_trusted_release_asset_url(
+            "https://github.com/nyb0406/Nivox-Wallpaper/releases/download/v0.1.9/Nivox-Wallpaper-Setup.exe"
+        ));
+        assert!(!is_trusted_release_asset_url(
+            "https://github.com/other/repo/releases/download/v0.1.9/Nivox-Wallpaper-Setup.exe"
+        ));
+    }
+
+    #[test]
+    fn http_stream_cap_and_installer_confinement_enforce_limits() {
+        let mut out = Vec::new();
+        let mut chunks = [vec![b'a'; 8], vec![b'b'; 8]].into_iter();
+        let err = read_http_stream_capped(
+            0,
+            12,
+            &mut out,
+            |_, _| {},
+            |buf| {
+                if let Some(chunk) = chunks.next() {
+                    buf[..chunk.len()].copy_from_slice(&chunk);
+                    Ok(chunk.len())
+                } else {
+                    Ok(0)
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("12 byte limit"));
+        assert_eq!(out.len(), 8);
+
+        let updates = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let setup_in = updates.path().join("Nivox-Wallpaper-Setup-0.2.0.exe");
+        let setup_out = outside.path().join("Nivox-Wallpaper-Setup-0.2.0.exe");
+        fs::write(&setup_in, b"MZvalid-setup-bytes").unwrap();
+        fs::write(&setup_out, b"MZoutside-setup-bytes").unwrap();
+        let digest_in = sha256_file_cng(&setup_in).unwrap();
+        let digest_out = sha256_file_cng(&setup_out).unwrap();
+
+        assert!(verify_installer_ready(&setup_in, &digest_in, updates.path()).is_ok());
+        assert!(verify_installer_ready(&setup_out, &digest_out, updates.path()).is_err());
+        assert!(
+            verify_installer_ready(
+                &setup_in,
+                "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                updates.path()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -797,10 +930,14 @@ mod tests {
                 }
             ]
         }"#;
-        let current = Version::parse("0.1.8").unwrap();
+        let v018 = Version::parse("0.1.8").unwrap();
+        let v019 = Version::parse("v0.1.9").unwrap();
+        assert!(v019 > v018);
+
+        let current = Version::parse("0.1.9").unwrap();
         let candidate = parse_release_candidate(payload, current)
             .unwrap()
-            .expect("v0.2.0 should be newer than 0.1.8");
+            .expect("v0.2.0 should be newer than 0.1.9");
         assert_eq!(candidate.version.to_string(), "0.2.0");
         assert_eq!(candidate.installer.name, INSTALLER_ASSET_NAME);
         assert_eq!(candidate.checksum.name, CHECKSUM_ASSET_NAME);

@@ -1,4 +1,6 @@
 use std::{
+    cell::RefCell,
+    collections::HashMap,
     ffi::c_void,
     ptr::null_mut,
     sync::atomic::{AtomicBool, AtomicIsize, Ordering},
@@ -45,10 +47,43 @@ const OVERLAY_CLASS: PCWSTR = w!("NivoxCursorOverlay");
 const ENV_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 const PRE_HIDE_COOLDOWN: Duration = Duration::from_millis(600);
 const CAPTURE_COOLDOWN: Duration = Duration::from_millis(1500);
+const PID_CACHE_TTL: Duration = Duration::from_secs(5);
+const LOG_RATE_LIMIT: Duration = Duration::from_secs(10);
 const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
 
 static OVERLAY_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static CAPTURE_EVENT_SEEN: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static PID_NAME_CACHE: RefCell<HashMap<u32, (Option<String>, Instant)>> =
+        RefCell::new(HashMap::new());
+}
+
+fn trim_cooldown_on_release(now: Instant, cooldown_until: Option<Instant>) -> Option<Instant> {
+    cooldown_until.filter(|until| now < *until)
+}
+
+fn poll_wait_for_state(paused_by_env: bool, fast_mode: bool) -> u32 {
+    if paused_by_env || !fast_mode { 100 } else { 16 }
+}
+
+fn should_emit_rate_limited_log(
+    last_logged: &mut HashMap<&'static str, Instant>,
+    reason: &'static str,
+    now: Instant,
+    min_interval: Duration,
+) -> bool {
+    if let Some(prev) = last_logged.get(reason)
+        && now.duration_since(*prev) < min_interval
+    {
+        return false;
+    }
+    if last_logged.len() >= 32 {
+        last_logged.retain(|_, at| now.duration_since(*at) < min_interval);
+    }
+    last_logged.insert(reason, now);
+    true
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OverlayVisibility {
@@ -251,15 +286,15 @@ pub struct CursorOverlay {
     paused_by_env: bool,
     fast_mode: bool,
     was_snapshot_down: bool,
-    last_trigger_logged: CaptureTrigger,
     logged_capture_window: bool,
+    log_reasons: HashMap<&'static str, Instant>,
     capture_cooldown_until: Option<Instant>,
     win_event_hooks: Vec<HWINEVENTHOOK>,
 }
 
 impl CursorOverlay {
     pub fn new() -> Result<Self> {
-        // SAFETY: Registers overlay window class and creates a click-through layered window.
+        // SAFETY: Registers overlay window class and creates a hidden click-through layered window.
         unsafe {
             let hinst = GetModuleHandleW(None)?;
             let wc = WNDCLASSW {
@@ -293,27 +328,6 @@ impl CursorOverlay {
             OVERLAY_HWND_RAW.store(hwnd.0 as isize, Ordering::Release);
             CAPTURE_EVENT_SEEN.store(false, Ordering::Release);
 
-            let mut win_event_hooks = Vec::new();
-            for event in [
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_OBJECT_CREATE,
-                EVENT_OBJECT_SHOW,
-                EVENT_OBJECT_UNCLOAKED,
-            ] {
-                let hook = SetWinEventHook(
-                    event,
-                    event,
-                    None,
-                    Some(capture_win_event_proc),
-                    0,
-                    0,
-                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-                );
-                if !hook.is_invalid() {
-                    win_event_hooks.push(hook);
-                }
-            }
-
             Ok(Self {
                 hwnd,
                 vx,
@@ -333,22 +347,76 @@ impl CursorOverlay {
                 paused_by_env: false,
                 fast_mode: false,
                 was_snapshot_down: false,
-                last_trigger_logged: CaptureTrigger::None,
                 logged_capture_window: false,
+                log_reasons: HashMap::new(),
                 capture_cooldown_until: None,
-                win_event_hooks,
+                win_event_hooks: Vec::new(),
             })
         }
     }
 
-    pub fn poll_wait_ms(&self) -> u32 {
-        if self.fast_mode {
-            16
-        } else if self.paused_by_env {
-            100
-        } else {
-            33
+    fn log_rate_limited(&mut self, reason: &'static str, level: &str, msg: &str) {
+        if should_emit_rate_limited_log(
+            &mut self.log_reasons,
+            reason,
+            Instant::now(),
+            LOG_RATE_LIMIT,
+        ) {
+            append_log("daemon.log", level, msg);
         }
+    }
+
+    fn install_win_event_hooks(&mut self) {
+        if !self.win_event_hooks.is_empty() {
+            return;
+        }
+        CAPTURE_EVENT_SEEN.store(false, Ordering::Release);
+        let mut failed = 0usize;
+        // SAFETY: Registers out-of-context WinEvent hooks for this thread's message loop.
+        unsafe {
+            for event in [
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_OBJECT_CREATE,
+                EVENT_OBJECT_SHOW,
+                EVENT_OBJECT_UNCLOAKED,
+            ] {
+                let hook = SetWinEventHook(
+                    event,
+                    event,
+                    None,
+                    Some(capture_win_event_proc),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
+                if hook.is_invalid() {
+                    failed += 1;
+                } else {
+                    self.win_event_hooks.push(hook);
+                }
+            }
+        }
+        if failed > 0 {
+            self.log_rate_limited(
+                "win_event_hook_fail",
+                "WARN",
+                &format!("SetWinEventHook failed for {failed} capture-detection event(s)"),
+            );
+        }
+    }
+
+    fn uninstall_win_event_hooks(&mut self) {
+        CAPTURE_EVENT_SEEN.store(false, Ordering::Release);
+        // SAFETY: Unhooks out-of-context WinEvent hooks owned by this thread.
+        unsafe {
+            for hook in self.win_event_hooks.drain(..) {
+                let _ = UnhookWinEvent(hook);
+            }
+        }
+    }
+
+    pub fn poll_wait_ms(&self) -> u32 {
+        poll_wait_for_state(self.paused_by_env, self.fast_mode)
     }
 
     pub fn apply_settings(&mut self, settings: &CursorSettings) {
@@ -356,35 +424,38 @@ impl CursorOverlay {
             self.release_and_hide();
             return;
         }
+        self.install_win_event_hooks();
         self.sync_bounds();
         self.canvas.resize(self.vw, self.vh);
         self.last_tick = Instant::now();
         self.cleared_while_idle = false;
         self.last_env_check = Instant::now() - ENV_CHECK_INTERVAL;
+        let event_seen = CAPTURE_EVENT_SEEN.swap(false, Ordering::AcqRel);
         let hotkey_blocked = current_capture_hotkey(&mut self.was_snapshot_down)
             != CaptureTrigger::None
             || capture_cooldown_active(self.last_tick, self.capture_cooldown_until);
-        self.paused_by_env = hotkey_blocked || should_pause_env(settings);
+        self.paused_by_env = hotkey_blocked || event_seen || should_pause_env(settings);
         if self.paused_by_env || self.engine.is_idle(settings) {
             // Do not keep an empty fullscreen WS_VISIBLE window hovering while idle or capturing.
             self.hide();
-        } else if self.visible {
-            self.position_window(settings.scope);
+            self.fast_mode = false;
+        } else if self.visible && !self.position_window(settings) {
+            self.fast_mode = false;
         }
     }
 
     /// Completely hides the overlay, releases the DIBSurface + pixel buffer, and stops tracking.
     pub fn release_and_hide(&mut self) {
         self.hide();
+        self.uninstall_win_event_hooks();
         self.engine.clear();
         self.dib = None;
         self.canvas.release_memory();
         self.last_cursor = None;
-        self.capture_cooldown_until = None;
+        self.capture_cooldown_until =
+            trim_cooldown_on_release(Instant::now(), self.capture_cooldown_until);
         self.was_snapshot_down = false;
-        self.last_trigger_logged = CaptureTrigger::None;
         self.logged_capture_window = false;
-        CAPTURE_EVENT_SEEN.store(false, Ordering::Release);
         self.fast_mode = false;
     }
 
@@ -427,11 +498,21 @@ impl CursorOverlay {
         }
     }
 
-    fn position_window(&mut self, scope: OverlayScope) {
+    fn position_window(&mut self, settings: &CursorSettings) -> bool {
+        let now = Instant::now();
+        if current_capture_hotkey(&mut self.was_snapshot_down) != CaptureTrigger::None
+            || capture_cooldown_active(now, self.capture_cooldown_until)
+            || CAPTURE_EVENT_SEEN.load(Ordering::Acquire)
+            || should_pause_env(settings)
+        {
+            self.paused_by_env = true;
+            self.hide();
+            return false;
+        }
         set_window_cloaked(self.hwnd, false);
         // SAFETY: Updates Z-order using valid top-level window handles without activating.
         unsafe {
-            let insert_after = match scope {
+            let insert_after = match settings.scope {
                 OverlayScope::Everywhere => HWND_TOPMOST,
                 OverlayScope::DesktopOnly => {
                     let _ = SetWindowPos(
@@ -457,15 +538,19 @@ impl CursorOverlay {
             );
             self.visible = true;
         }
+        true
     }
 
     /// Advances the overlay by one tick; returns `true` when 60 FPS ticking should stay active.
     pub fn tick(&mut self, settings: &CursorSettings) -> bool {
         if settings.effect == CursorEffectKind::None {
-            if self.visible || self.dib.is_some() {
+            if self.visible || self.dib.is_some() || !self.win_event_hooks.is_empty() {
                 self.release_and_hide();
             }
             return false;
+        }
+        if self.win_event_hooks.is_empty() {
+            self.install_win_event_hooks();
         }
 
         let now = Instant::now();
@@ -479,14 +564,11 @@ impl CursorOverlay {
                 let until = now + CAPTURE_COOLDOWN;
                 self.capture_cooldown_until =
                     Some(self.capture_cooldown_until.map_or(until, |c| c.max(until)));
-                if self.last_trigger_logged != CaptureTrigger::PrintScreen {
-                    append_log(
-                        "daemon.log",
-                        "INFO",
-                        "Cursor overlay suppressed (1500ms): PrintScreen (VK_SNAPSHOT)",
-                    );
-                    self.last_trigger_logged = CaptureTrigger::PrintScreen;
-                }
+                self.log_rate_limited(
+                    "prtsc",
+                    "INFO",
+                    "Cursor overlay suppressed (1500ms): PrintScreen (VK_SNAPSHOT)",
+                );
                 self.paused_by_env = true;
                 self.hide();
                 self.engine.clear();
@@ -496,14 +578,11 @@ impl CursorOverlay {
                 let until = now + CAPTURE_COOLDOWN;
                 self.capture_cooldown_until =
                     Some(self.capture_cooldown_until.map_or(until, |c| c.max(until)));
-                if self.last_trigger_logged != CaptureTrigger::WinShiftS {
-                    append_log(
-                        "daemon.log",
-                        "INFO",
-                        "Cursor overlay suppressed (1500ms): Win+Shift+S",
-                    );
-                    self.last_trigger_logged = CaptureTrigger::WinShiftS;
-                }
+                self.log_rate_limited(
+                    "win_shift_s",
+                    "INFO",
+                    "Cursor overlay suppressed (1500ms): Win+Shift+S",
+                );
                 self.paused_by_env = true;
                 self.hide();
                 self.engine.clear();
@@ -513,14 +592,11 @@ impl CursorOverlay {
                 let until = now + PRE_HIDE_COOLDOWN;
                 self.capture_cooldown_until =
                     Some(self.capture_cooldown_until.map_or(until, |c| c.max(until)));
-                if self.last_trigger_logged == CaptureTrigger::None {
-                    append_log(
-                        "daemon.log",
-                        "INFO",
-                        "Cursor overlay pre-hidden (600ms): Win+Shift held",
-                    );
-                    self.last_trigger_logged = CaptureTrigger::WinShiftPreHide;
-                }
+                self.log_rate_limited(
+                    "win_shift_pre",
+                    "INFO",
+                    "Cursor overlay pre-hidden (600ms): Win+Shift held",
+                );
                 self.paused_by_env = true;
                 self.hide();
                 self.engine.clear();
@@ -533,8 +609,8 @@ impl CursorOverlay {
             if !self.logged_capture_window {
                 let desc = find_active_capture_window_desc()
                     .unwrap_or_else(|| "WinEvent capture window".into());
-                append_log(
-                    "daemon.log",
+                self.log_rate_limited(
+                    "win_event_capture",
                     "INFO",
                     &format!("Cursor overlay suppressed via WinEvent: {desc}"),
                 );
@@ -550,31 +626,26 @@ impl CursorOverlay {
         let in_cooldown = capture_cooldown_active(now, self.capture_cooldown_until);
         if !in_cooldown {
             self.capture_cooldown_until = None;
-            if trigger == CaptureTrigger::None {
-                self.last_trigger_logged = CaptureTrigger::None;
-            }
         }
 
-        // Foreground capture check runs every active tick; full EnumWindows runs every 100ms
-        // as fallback alongside the WinEvent hooks.
-        let fg_snipping = is_foreground_capture_window();
-        if in_cooldown
-            || fg_snipping
-            || now.duration_since(self.last_env_check) >= ENV_CHECK_INTERVAL
+        // Foreground capture check runs every active tick; full EnumWindows runs at most every 100ms
+        // (and never repeatedly while capture cooldown already forces pause).
+        let fg_desc = foreground_capture_window_desc();
+        if fg_desc.is_some()
+            || (!in_cooldown && now.duration_since(self.last_env_check) >= ENV_CHECK_INTERVAL)
         {
             self.last_env_check = now;
-            let active_capture = fg_snipping.then(find_active_capture_window_desc).flatten();
-            let snipping_desc = active_capture.or_else(find_active_capture_window_desc);
-            if let Some(ref desc) = snipping_desc
-                && !self.logged_capture_window
-            {
-                append_log(
-                    "daemon.log",
-                    "INFO",
-                    &format!("Cursor overlay suppressed by capture window: {desc}"),
-                );
-                self.logged_capture_window = true;
-            } else if snipping_desc.is_none() {
+            let snipping_desc = fg_desc.or_else(find_active_capture_window_desc);
+            if let Some(ref desc) = snipping_desc {
+                if !self.logged_capture_window {
+                    self.log_rate_limited(
+                        "capture_enum",
+                        "INFO",
+                        &format!("Cursor overlay suppressed by capture window: {desc}"),
+                    );
+                    self.logged_capture_window = true;
+                }
+            } else {
                 self.logged_capture_window = false;
             }
             let should_pause = in_cooldown
@@ -589,6 +660,11 @@ impl CursorOverlay {
                     self.clear_surface();
                 }
             }
+        } else if in_cooldown && !self.paused_by_env {
+            self.paused_by_env = true;
+            self.hide();
+            self.engine.clear();
+            self.clear_surface();
         }
 
         if self.paused_by_env {
@@ -633,12 +709,14 @@ impl CursorOverlay {
                     self.cleared_while_idle = true;
                 }
                 self.hide();
+                self.fast_mode = false;
                 false
             }
             OverlayVisibility::Show => {
                 if capture_cooldown_active(now, self.capture_cooldown_until) {
                     self.paused_by_env = true;
                     self.hide();
+                    self.fast_mode = false;
                     return false;
                 }
                 if !self.visible {
@@ -648,6 +726,7 @@ impl CursorOverlay {
                         self.hide();
                         self.engine.clear();
                         self.clear_surface();
+                        self.fast_mode = false;
                         return false;
                     }
                 }
@@ -655,15 +734,9 @@ impl CursorOverlay {
                 // Upload the current frame before revealing the layered window so no blank/stale
                 // fullscreen surface appears during Snipping Tool or window captures.
                 self.render_surface(settings);
-                if !self.visible {
-                    if should_pause_env(settings)
-                        || capture_cooldown_active(now, self.capture_cooldown_until)
-                    {
-                        self.paused_by_env = true;
-                        self.hide();
-                        return false;
-                    }
-                    self.position_window(settings.scope);
+                if !self.visible && !self.position_window(settings) {
+                    self.fast_mode = false;
+                    return false;
                 }
                 self.fast_mode = true;
                 true
@@ -928,23 +1001,47 @@ fn window_process_filename(hwnd: HWND) -> Option<String> {
         if pid == 0 || pid == GetCurrentProcessId() {
             return None;
         }
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 512];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            process,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &raw mut len,
-        )
-        .is_ok();
-        let _ = CloseHandle(process);
-        if !ok || len == 0 {
-            return None;
-        }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
-        full.rsplit(['\\', '/']).next().map(str::to_string)
     }
+    let now = Instant::now();
+    if let Some(cached) = PID_NAME_CACHE.with(|cell| {
+        let map = cell.borrow();
+        map.get(&pid)
+            .filter(|(_, ts)| now.duration_since(*ts) < PID_CACHE_TTL)
+            .map(|(name, _)| name.clone())
+    }) {
+        return cached;
+    }
+
+    // SAFETY: Read-only Win32 process query on miss.
+    let resolved = unsafe {
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+            .ok()
+            .and_then(|process| {
+                let mut buf = [0u16; 512];
+                let mut len = buf.len() as u32;
+                let ok = QueryFullProcessImageNameW(
+                    process,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(buf.as_mut_ptr()),
+                    &raw mut len,
+                )
+                .is_ok();
+                let _ = CloseHandle(process);
+                if !ok || len == 0 {
+                    return None;
+                }
+                let full = String::from_utf16_lossy(&buf[..len as usize]);
+                full.rsplit(['\\', '/']).next().map(str::to_string)
+            })
+    };
+    PID_NAME_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if map.len() >= 128 {
+            map.retain(|_, (_, ts)| now.duration_since(*ts) < PID_CACHE_TTL);
+        }
+        map.insert(pid, (resolved.clone(), now));
+    });
+    resolved
 }
 
 fn describe_if_capture_overlay(hwnd: HWND) -> Option<String> {
@@ -1008,16 +1105,14 @@ fn is_hwnd_capture_overlay(hwnd: HWND) -> bool {
     describe_if_capture_overlay(hwnd).is_some()
 }
 
-fn is_foreground_capture_window() -> bool {
+fn foreground_capture_window_desc() -> Option<String> {
     // SAFETY: Read-only query of foreground window handle.
     let fg = unsafe { GetForegroundWindow() };
-    is_hwnd_capture_overlay(fg)
+    describe_if_capture_overlay(fg)
 }
 
 fn find_active_capture_window_desc() -> Option<String> {
-    // SAFETY: Read-only query of foreground window handle.
-    let fg = unsafe { GetForegroundWindow() };
-    if let Some(desc) = describe_if_capture_overlay(fg) {
+    if let Some(desc) = foreground_capture_window_desc() {
         return Some(desc);
     }
     let mut found: Option<String> = None;
@@ -1062,7 +1157,7 @@ fn is_fullscreen_app_active() -> bool {
             return false;
         }
         let cls = window_class_name(fg);
-        if is_desktop_shell_class(&cls) {
+        if cls == "NivoxCursorOverlay" || is_desktop_shell_class(&cls) || is_window_cloaked(fg) {
             return false;
         }
         let mut rect = RECT::default();
@@ -1259,6 +1354,51 @@ mod tests {
             false,
             false,
             false
+        ));
+    }
+
+    #[test]
+    fn idle_poll_wait_cooldown_preservation_and_log_rate_limits() {
+        assert_eq!(poll_wait_for_state(false, true), 16);
+        assert_eq!(poll_wait_for_state(false, false), 100);
+        assert_eq!(poll_wait_for_state(true, true), 100);
+        assert_eq!(poll_wait_for_state(true, false), 100);
+
+        let now = Instant::now();
+        let active_deadline = Some(now + Duration::from_millis(800));
+        let expired_deadline = Some(now - Duration::from_millis(10));
+        assert_eq!(
+            trim_cooldown_on_release(now, active_deadline),
+            active_deadline
+        );
+        assert_eq!(trim_cooldown_on_release(now, expired_deadline), None);
+
+        let mut log_map = HashMap::new();
+        assert!(should_emit_rate_limited_log(
+            &mut log_map,
+            "win_shift_pre",
+            now,
+            LOG_RATE_LIMIT
+        ));
+        assert!(!should_emit_rate_limited_log(
+            &mut log_map,
+            "win_shift_pre",
+            now + Duration::from_secs(2),
+            LOG_RATE_LIMIT
+        ));
+        // Distinct reasons remain independent.
+        assert!(should_emit_rate_limited_log(
+            &mut log_map,
+            "prtsc",
+            now + Duration::from_secs(2),
+            LOG_RATE_LIMIT
+        ));
+        // Same reason emits again once interval elapses.
+        assert!(should_emit_rate_limited_log(
+            &mut log_map,
+            "win_shift_pre",
+            now + Duration::from_secs(11),
+            LOG_RATE_LIMIT
         ));
     }
 }

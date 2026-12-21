@@ -1,8 +1,9 @@
 use std::{
     collections::hash_map::RandomState,
+    ffi::OsString,
     fs::{self, File},
     hash::{BuildHasher, Hasher},
-    io,
+    io::{self, Read},
     os::windows::fs::MetadataExt,
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -22,6 +23,8 @@ const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 const MAX_VIDEO_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_MANAGED_FOLDER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_MANAGED_FILES: usize = 2_000;
+const MAX_MANAGED_DEPTH: usize = 16;
+const MAX_MANAGED_DIRS: usize = 200;
 const DELETE_RETRIES: usize = 6;
 const DELETE_RETRY_DELAY: Duration = Duration::from_millis(80);
 
@@ -120,7 +123,7 @@ fn generate_managed_id(managed_root: &Path) -> Result<String> {
     bail!("Could not allocate unique wallpaper directory ID")
 }
 
-fn copy_file_verified(src: &Path, dst: &Path) -> Result<u64> {
+fn copy_file_verified(src: &Path, dst: &Path, max_bytes: u64) -> Result<u64> {
     if is_reparse_point(src) {
         bail!(
             "Symlinks and junctions are not supported in wallpaper imports: {}",
@@ -132,12 +135,38 @@ fn copy_file_verified(src: &Path, dst: &Path) -> Result<u64> {
         bail!("Not a regular file: {}", src.display());
     }
     let expected = src_meta.len();
-    let mut reader = File::open(src).with_context(|| format!("Open {}", src.display()))?;
+    if expected > max_bytes {
+        bail!(
+            "Wallpaper file exceeds {} bytes limit ({expected} bytes): {}",
+            max_bytes,
+            src.display()
+        );
+    }
+    let reader = File::open(src).with_context(|| format!("Open {}", src.display()))?;
+    let mut limited = reader.take(max_bytes.saturating_add(1));
     let mut writer = File::create(dst).with_context(|| format!("Create {}", dst.display()))?;
-    let copied = io::copy(&mut reader, &mut writer)
-        .with_context(|| format!("Copy {} -> {}", src.display(), dst.display()))?;
+    let copied = match io::copy(&mut limited, &mut writer) {
+        Ok(n) => n,
+        Err(err) => {
+            drop(writer);
+            let _ = fs::remove_file(dst);
+            return Err(err)
+                .with_context(|| format!("Copy {} -> {}", src.display(), dst.display()));
+        }
+    };
+    if copied > max_bytes {
+        drop(writer);
+        let _ = fs::remove_file(dst);
+        bail!(
+            "Wallpaper file exceeded {} bytes limit during copy: {}",
+            max_bytes,
+            src.display()
+        );
+    }
     writer.sync_all()?;
     if copied != expected {
+        drop(writer);
+        let _ = fs::remove_file(dst);
         bail!(
             "Incomplete file copy for {} ({copied} != {expected} bytes)",
             src.display()
@@ -151,6 +180,8 @@ fn copy_dir_no_symlinks(
     dst_dir: &Path,
     total_bytes: &mut u64,
     file_count: &mut usize,
+    dir_count: &mut usize,
+    depth: usize,
 ) -> Result<()> {
     for entry in
         fs::read_dir(src_dir).with_context(|| format!("Read folder {}", src_dir.display()))?
@@ -167,9 +198,23 @@ fn copy_dir_no_symlinks(
         let dst_path = dst_dir.join(&name);
         let meta = fs::symlink_metadata(&src_path)?;
         if meta.is_dir() {
+            if depth >= MAX_MANAGED_DEPTH {
+                bail!("Wallpaper folder exceeds maximum nesting depth ({MAX_MANAGED_DEPTH})");
+            }
+            *dir_count += 1;
+            if *dir_count > MAX_MANAGED_DIRS {
+                bail!("Wallpaper folder exceeds {MAX_MANAGED_DIRS} subdirectories limit");
+            }
             fs::create_dir(&dst_path)
                 .with_context(|| format!("Create folder {}", dst_path.display()))?;
-            copy_dir_no_symlinks(&src_path, &dst_path, total_bytes, file_count)?;
+            copy_dir_no_symlinks(
+                &src_path,
+                &dst_path,
+                total_bytes,
+                file_count,
+                dir_count,
+                depth + 1,
+            )?;
         } else if meta.is_file() {
             *file_count += 1;
             if *file_count > MAX_MANAGED_FILES {
@@ -179,7 +224,9 @@ fn copy_dir_no_symlinks(
                 .checked_add(meta.len())
                 .filter(|sum| *sum <= MAX_MANAGED_FOLDER_BYTES)
                 .context("Wallpaper folder exceeds 2 GiB size limit")?;
-            copy_file_verified(&src_path, &dst_path)?;
+            let remaining_bytes =
+                MAX_MANAGED_FOLDER_BYTES.saturating_sub(*total_bytes - meta.len());
+            copy_file_verified(&src_path, &dst_path, remaining_bytes)?;
         }
     }
     Ok(())
@@ -228,17 +275,23 @@ pub fn copy_to_managed(source: &Path) -> Result<ManagedCopy> {
             .entry
             .parent()
             .context("Web wallpaper must reside in a directory")?;
+        if is_reparse_point(folder) {
+            bail!("Wallpaper folder cannot be a symlink or junction");
+        }
         let folder_canon = regular_path(&fs::canonicalize(folder)?);
         if is_reparse_point(&folder_canon) {
             bail!("Wallpaper folder cannot be a symlink or junction");
         }
         let mut total_bytes = 0u64;
         let mut file_count = 0usize;
+        let mut dir_count = 0usize;
         copy_dir_no_symlinks(
             &folder_canon,
             staging.path(),
             &mut total_bytes,
             &mut file_count,
+            &mut dir_count,
+            0,
         )?;
         meta.entry
             .strip_prefix(&folder_canon)
@@ -256,15 +309,42 @@ pub fn copy_to_managed(source: &Path) -> Result<ManagedCopy> {
             .file_name()
             .context("Wallpaper file has no filename")?;
         let dst_file = staging.path().join(file_name);
-        copy_file_verified(&validated, &dst_file)?;
+        copy_file_verified(&validated, &dst_file, max_bytes)?;
         if kind == Kind::Hlsl {
             let spv_src = validated.with_extension("spv");
-            if spv_src.is_file()
-                && !is_reparse_point(&spv_src)
-                && let Ok(valid_spv) = validate_local_file(&spv_src, Some(4 * 1024 * 1024))
-                && let Some(spv_name) = valid_spv.file_name()
-            {
-                copy_file_verified(&valid_spv, &staging.path().join(spv_name))?;
+            if fs::symlink_metadata(&spv_src).is_ok() {
+                if is_reparse_point(&spv_src) {
+                    crate::append_log(
+                        "daemon.log",
+                        "WARN",
+                        &format!(
+                            "Skipping companion .spv shader {} (symlink/junction not supported)",
+                            spv_src.display()
+                        ),
+                    );
+                } else {
+                    match validate_local_file(&spv_src, Some(4 * 1024 * 1024)) {
+                        Ok(valid_spv) => {
+                            if let Some(spv_name) = valid_spv.file_name() {
+                                copy_file_verified(
+                                    &valid_spv,
+                                    &staging.path().join(spv_name),
+                                    4 * 1024 * 1024,
+                                )?;
+                            }
+                        }
+                        Err(err) => {
+                            crate::append_log(
+                                "daemon.log",
+                                "WARN",
+                                &format!(
+                                    "Skipping companion .spv shader {}: {err:#}",
+                                    spv_src.display()
+                                ),
+                            );
+                        }
+                    }
+                }
             }
         }
         PathBuf::from(file_name)
@@ -302,7 +382,7 @@ fn has_reparse_ancestor_inside_root(root: &Path, target: &Path) -> bool {
     false
 }
 
-fn verify_tree_no_reparse_points(dir: &Path) -> Result<()> {
+fn verify_tree_no_reparse_points(dir: &Path, depth: usize, dir_count: &mut usize) -> Result<()> {
     if is_reparse_point(dir) {
         bail!(
             "Refusing to traverse symlink or junction: {}",
@@ -319,10 +399,63 @@ fn verify_tree_no_reparse_points(dir: &Path) -> Result<()> {
             );
         }
         if p.is_dir() {
-            verify_tree_no_reparse_points(&p)?;
+            if depth >= MAX_MANAGED_DEPTH {
+                bail!("Managed directory exceeds maximum traversal depth ({MAX_MANAGED_DEPTH})");
+            }
+            *dir_count += 1;
+            if *dir_count > MAX_MANAGED_DIRS {
+                bail!("Managed directory exceeds {MAX_MANAGED_DIRS} subdirectories limit");
+            }
+            verify_tree_no_reparse_points(&p, depth + 1, dir_count)?;
         }
     }
     Ok(())
+}
+
+fn is_managed_item_dir_name(comp: Component<'_>) -> bool {
+    matches!(
+        comp,
+        Component::Normal(s)
+            if s.to_str().is_some_and(|name| {
+                name.starts_with("wall-") && name.len() > 5 && validate_safe_id(name)
+            })
+    )
+}
+
+fn resolve_nonexistent_inside_root(
+    clean_input: &Path,
+    root_canon: &Path,
+) -> Result<Option<PathBuf>> {
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cur = clean_input;
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            return Ok(None);
+        };
+        if tail.len() >= MAX_MANAGED_DEPTH + 8 {
+            return Ok(None);
+        }
+        tail.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            return Ok(None);
+        };
+        cur = parent;
+    }
+    if has_reparse_ancestor_inside_root(root_canon, cur) {
+        bail!(
+            "Refusing deletion across symlink or junction: {}",
+            cur.display()
+        );
+    }
+    let anc_canon = regular_path(&fs::canonicalize(cur)?);
+    if !path_starts_with_case_insensitive(&anc_canon, root_canon) {
+        return Ok(None);
+    }
+    let mut resolved = anc_canon;
+    for part in tail.iter().rev() {
+        resolved.push(part);
+    }
+    Ok(path_starts_with_case_insensitive(&resolved, root_canon).then_some(resolved))
 }
 
 fn paths_eq_case_insensitive(a: &Path, b: &Path) -> bool {
@@ -408,11 +541,6 @@ pub fn delete_managed_wallpaper_path(
     }
     let root_canon = regular_path(&fs::canonicalize(&managed_root)?);
 
-    // Check syntactic boundary first so missing external paths return SkippedExternal.
-    if !path_starts_with_case_insensitive(&clean_input, &root_canon) && !clean_input.exists() {
-        return Ok(DeleteOutcome::SkippedExternal);
-    }
-
     if clean_input.exists() {
         if has_reparse_ancestor_inside_root(&root_canon, &clean_input) {
             bail!(
@@ -435,6 +563,12 @@ pub fn delete_managed_wallpaper_path(
             .components()
             .nth(root_canon.components().count())
             .context("Missing relative component inside managed root")?;
+        if !is_managed_item_dir_name(first_child_comp) {
+            bail!(
+                "Refusing to delete unmanaged entry inside wallpapers folder: {}",
+                target_canon.display()
+            );
+        }
         let owned_target = if rel_count >= 2 {
             root_canon.join(first_child_comp)
         } else {
@@ -451,7 +585,8 @@ pub fn delete_managed_wallpaper_path(
             );
         }
         if owned_target.is_dir() {
-            verify_tree_no_reparse_points(&owned_target)?;
+            let mut dir_count = 0usize;
+            verify_tree_no_reparse_points(&owned_target, 0, &mut dir_count)?;
         }
 
         if is_path_referenced(&owned_target, &target_canon, remaining_library) {
@@ -466,16 +601,26 @@ pub fn delete_managed_wallpaper_path(
         return Ok(DeleteOutcome::RemovedManaged);
     }
 
+    let Some(resolved_missing) = resolve_nonexistent_inside_root(&clean_input, &root_canon)? else {
+        return Ok(DeleteOutcome::SkippedExternal);
+    };
+
     // Target file is already missing, but check if its managed `<id>` subfolder still exists.
-    let rel_count = clean_input
+    let rel_count = resolved_missing
         .components()
         .count()
         .saturating_sub(root_canon.components().count());
     if rel_count >= 2
-        && let Some(first_comp) = clean_input
+        && let Some(first_comp) = resolved_missing
             .components()
             .nth(root_canon.components().count())
     {
+        if !is_managed_item_dir_name(first_comp) {
+            bail!(
+                "Refusing to delete unmanaged entry inside wallpapers folder: {}",
+                resolved_missing.display()
+            );
+        }
         let owned_dir = root_canon.join(first_comp);
         if owned_dir.is_dir() && !paths_eq_case_insensitive(&owned_dir, &root_canon) {
             if is_reparse_point(&owned_dir) {
@@ -490,8 +635,9 @@ pub fn delete_managed_wallpaper_path(
             {
                 bail!("Managed folder escaped root boundary");
             }
-            verify_tree_no_reparse_points(&dir_canon)?;
-            if is_path_referenced(&dir_canon, &clean_input, remaining_library) {
+            let mut dir_count = 0usize;
+            verify_tree_no_reparse_points(&dir_canon, 0, &mut dir_count)?;
+            if is_path_referenced(&dir_canon, &resolved_missing, remaining_library) {
                 return Ok(DeleteOutcome::SkippedSharedReference);
             }
             remove_dir_with_retry(&dir_canon)?;
@@ -519,6 +665,74 @@ fn is_path_referenced(
     })
 }
 
+fn canonical_cache_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    for root in [playback_cache_dir().ok(), legacy_playback_cache_dir()]
+        .into_iter()
+        .flatten()
+    {
+        if root.exists()
+            && !is_reparse_point(&root)
+            && let Ok(canon) = fs::canonicalize(&root).map(|p| regular_path(&p))
+            && !roots
+                .iter()
+                .any(|existing| paths_eq_case_insensitive(existing, &canon))
+        {
+            roots.push(canon);
+        }
+    }
+    roots
+}
+
+fn path_within_roots(canon: &Path, roots: &[PathBuf]) -> bool {
+    roots.iter().any(|cache_canon| {
+        !paths_eq_case_insensitive(canon, cache_canon)
+            && path_starts_with_case_insensitive(canon, cache_canon)
+    })
+}
+
+fn resolve_safe_cache_file(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    if !path.is_file() || is_reparse_point(path) {
+        return None;
+    }
+    let canon = fs::canonicalize(path).map(|p| regular_path(&p)).ok()?;
+    path_within_roots(&canon, roots).then_some(canon)
+}
+
+fn referenced_proxy_paths_in_roots(library: &[Wallpaper], roots: &[PathBuf]) -> Vec<PathBuf> {
+    const PROXY_BOUNDS: [[u32; 2]; 2] = [[1920, 1080], [1280, 720]];
+    let mut refs: Vec<PathBuf> = Vec::new();
+    for item in library.iter().filter(|w| w.kind.video()) {
+        if let Some(recorded) = item.proxy_path.as_deref()
+            && let Some(canon) = resolve_safe_cache_file(recorded, roots)
+            && !refs
+                .iter()
+                .any(|p| paths_eq_case_insensitive(p.as_path(), &canon))
+        {
+            refs.push(canon);
+        }
+        if let Some(src) = item.path.as_deref() {
+            for cache_canon in roots {
+                for bounds in PROXY_BOUNDS {
+                    if let Some((proxy, _, _)) = crate::playback_cache::proxy_path_in(
+                        cache_canon,
+                        src,
+                        [item.width, item.height],
+                        bounds,
+                    ) && let Some(canon) = resolve_safe_cache_file(&proxy, roots)
+                        && !refs
+                            .iter()
+                            .any(|p| paths_eq_case_insensitive(p.as_path(), &canon))
+                    {
+                        refs.push(canon);
+                    }
+                }
+            }
+        }
+    }
+    refs
+}
+
 /// Compute unreferenced playback-cache proxy paths for `removed` BEFORE deleting `removed.path`
 /// (because `proxy_path` hashes source file size + mtime).
 pub fn collect_unreferenced_proxy_paths(
@@ -528,75 +742,126 @@ pub fn collect_unreferenced_proxy_paths(
     if !removed.kind.video() {
         return Vec::new();
     }
-    let Some(src) = removed.path.as_deref() else {
+    let roots = canonical_cache_roots();
+    if roots.is_empty() {
         return Vec::new();
-    };
-    let mut roots = Vec::new();
-    if let Ok(local_root) = playback_cache_dir() {
-        roots.push(local_root);
-    }
-    if let Some(legacy_root) = legacy_playback_cache_dir() {
-        roots.push(legacy_root);
     }
 
     const PROXY_BOUNDS: [[u32; 2]; 2] = [[1920, 1080], [1280, 720]];
+    let referenced = referenced_proxy_paths_in_roots(remaining_library, &roots);
     let mut candidates: Vec<PathBuf> = Vec::new();
-    for cache_root in roots {
-        if !cache_root.exists() || is_reparse_point(&cache_root) {
-            continue;
+
+    let same_video_source_dims = |other: &Wallpaper| -> bool {
+        other.kind.video()
+            && other.width == removed.width
+            && other.height == removed.height
+            && match (other.path.as_deref(), removed.path.as_deref()) {
+                (Some(op), Some(rp)) => {
+                    let op_c = fs::canonicalize(op)
+                        .map(|p| regular_path(&p))
+                        .unwrap_or_else(|_| regular_path(op));
+                    let rp_c = fs::canonicalize(rp)
+                        .map(|p| regular_path(&p))
+                        .unwrap_or_else(|_| regular_path(rp));
+                    paths_eq_case_insensitive(&op_c, &rp_c)
+                }
+                _ => false,
+            }
+    };
+
+    if let Some(recorded) = removed.proxy_path.as_deref()
+        && let Some(canon) = resolve_safe_cache_file(recorded, &roots)
+    {
+        let still_ref = referenced
+            .iter()
+            .any(|r| paths_eq_case_insensitive(r.as_path(), &canon))
+            || remaining_library.iter().any(same_video_source_dims);
+        if !still_ref {
+            candidates.push(canon);
         }
-        let Ok(cache_canon) = fs::canonicalize(&cache_root).map(|p| regular_path(&p)) else {
-            continue;
-        };
-        for bounds in PROXY_BOUNDS {
-            let Some((proxy, _, _)) = crate::playback_cache::proxy_path_in(
-                &cache_canon,
-                src,
-                [removed.width, removed.height],
-                bounds,
-            ) else {
-                continue;
-            };
-            if !proxy.is_file() || is_reparse_point(&proxy) {
-                continue;
-            }
-            let Ok(proxy_canon) = fs::canonicalize(&proxy).map(|p| regular_path(&p)) else {
-                continue;
-            };
-            if paths_eq_case_insensitive(&proxy_canon, &cache_canon)
-                || !path_starts_with_case_insensitive(&proxy_canon, &cache_canon)
-            {
-                continue;
-            }
-            let still_referenced = remaining_library.iter().any(|other| {
-                other.kind.video()
-                    && other.path.as_deref().is_some_and(|op| {
-                        PROXY_BOUNDS.iter().any(|ob| {
-                            crate::playback_cache::proxy_path_in(
-                                &cache_canon,
-                                op,
-                                [other.width, other.height],
-                                *ob,
-                            )
-                            .is_some_and(|(other_proxy, _, _)| {
-                                let other_canon = fs::canonicalize(&other_proxy)
-                                    .map(|p| regular_path(&p))
-                                    .unwrap_or(other_proxy);
-                                paths_eq_case_insensitive(&other_canon, &proxy_canon)
-                            })
-                        })
-                    })
-            });
-            if !still_referenced
-                && !candidates
+    }
+
+    if let Some(src) = removed.path.as_deref() {
+        for cache_canon in &roots {
+            for bounds in PROXY_BOUNDS {
+                let Some((proxy, _, _)) = crate::playback_cache::proxy_path_in(
+                    cache_canon,
+                    src,
+                    [removed.width, removed.height],
+                    bounds,
+                ) else {
+                    continue;
+                };
+                let Some(proxy_canon) = resolve_safe_cache_file(&proxy, &roots) else {
+                    continue;
+                };
+                let still_referenced = referenced
                     .iter()
-                    .any(|p| paths_eq_case_insensitive(p.as_path(), &proxy_canon))
-            {
-                candidates.push(proxy_canon);
+                    .any(|r| paths_eq_case_insensitive(r.as_path(), &proxy_canon));
+                if !still_referenced
+                    && !candidates
+                        .iter()
+                        .any(|p| paths_eq_case_insensitive(p.as_path(), &proxy_canon))
+                {
+                    candidates.push(proxy_canon);
+                }
             }
         }
     }
     candidates
+}
+
+pub fn sweep_orphaned_proxies(library: &[Wallpaper]) -> Result<usize> {
+    let roots = canonical_cache_roots();
+    if roots.is_empty() {
+        return Ok(0);
+    }
+    let referenced = referenced_proxy_paths_in_roots(library, &roots);
+    let mut removed_count = 0usize;
+    for cache_canon in &roots {
+        let Ok(entries) = fs::read_dir(cache_canon) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if is_reparse_point(&path) {
+                continue;
+            }
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name.contains(".partial-")
+                || !path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
+            {
+                continue;
+            }
+            let Ok(canon) = fs::canonicalize(&path).map(|p| regular_path(&p)) else {
+                continue;
+            };
+            if !path_within_roots(&canon, &roots) {
+                continue;
+            }
+            if referenced
+                .iter()
+                .any(|r| paths_eq_case_insensitive(r.as_path(), &canon))
+            {
+                continue;
+            }
+            if remove_file_with_retry(&canon).is_ok() {
+                removed_count += 1;
+            }
+        }
+    }
+    Ok(removed_count)
 }
 
 pub fn delete_proxy_files(paths: &[PathBuf]) -> Result<()> {
@@ -771,6 +1036,7 @@ mod tests {
             height: 2160,
             fps: Some(60.0),
             thumbnail: None,
+            proxy_path: None,
         };
         let (proxy_path, _, _) =
             crate::playback_cache::proxy_path(&copy.entry_path, [3840, 2160], [1920, 1080])
@@ -837,6 +1103,7 @@ mod tests {
             height: 2160,
             fps: Some(30.0),
             thumbnail: None,
+            proxy_path: None,
         }];
         let removed_item = Wallpaper {
             id: copy.id.clone(),
@@ -848,6 +1115,7 @@ mod tests {
             height: 2160,
             fps: Some(30.0),
             thumbnail: None,
+            proxy_path: None,
         };
         let (proxy_path, _, _) =
             crate::playback_cache::proxy_path(&copy.entry_path, [3840, 2160], [1920, 1080])
@@ -933,6 +1201,7 @@ mod tests {
             height: 2160,
             fps: Some(30.0),
             thumbnail: None,
+            proxy_path: None,
         }];
         let removed_item = Wallpaper {
             id: copy.id.clone(),
@@ -944,6 +1213,7 @@ mod tests {
             height: 2160,
             fps: Some(30.0),
             thumbnail: None,
+            proxy_path: None,
         };
         let (proxy_path, _, _) =
             crate::playback_cache::proxy_path(&copy.entry_path, [3840, 2160], [1920, 1080])
@@ -952,5 +1222,155 @@ mod tests {
         fs::write(&proxy_path, b"proxy").unwrap();
 
         assert!(collect_unreferenced_proxy_paths(&removed_item, &remaining).is_empty());
+    }
+
+    #[test]
+    fn custom_resolution_recorded_proxies_are_cleaned_and_swept() {
+        let _lock = lock_env();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let managed = tmp.path().join("managed_walls");
+        let _env = EnvGuard::enter(&cfg, &managed);
+
+        for bounds in [[1366, 768], [1920, 804]] {
+            let src = tmp
+                .path()
+                .join(format!("video_{}x{}.mp4", bounds[0], bounds[1]));
+            fs::write(&src, b"fake-4k-video").unwrap();
+            let copy = copy_to_managed(&src).unwrap();
+            let (proxy_path, _, _) =
+                crate::playback_cache::proxy_path(&copy.entry_path, [3840, 2160], bounds).unwrap();
+            fs::create_dir_all(proxy_path.parent().unwrap()).unwrap();
+            fs::write(&proxy_path, b"custom-proxy").unwrap();
+
+            let item = Wallpaper {
+                id: copy.id.clone(),
+                title: "CustomRes".into(),
+                kind: Kind::Mp4,
+                path: Some(copy.entry_path.clone()),
+                favorite: false,
+                width: 3840,
+                height: 2160,
+                fps: Some(60.0),
+                thumbnail: None,
+                proxy_path: Some(proxy_path.clone()),
+            };
+            let collected = collect_unreferenced_proxy_paths(&item, &[]);
+            assert_eq!(collected.len(), 1);
+            delete_proxy_files(&collected).unwrap();
+            assert!(!proxy_path.exists());
+            let _ = delete_managed_wallpaper_path(&copy.entry_path, &[]).unwrap();
+        }
+
+        // Verify startup sweep deletes unreferenced .mp4 while preserving referenced, .partial-*, and non-.mp4.
+        let src = tmp.path().join("active.mp4");
+        fs::write(&src, b"active-video").unwrap();
+        let copy = copy_to_managed(&src).unwrap();
+        let (active_proxy, _, _) =
+            crate::playback_cache::proxy_path(&copy.entry_path, [3840, 2160], [1366, 768]).unwrap();
+        let cache_dir = active_proxy.parent().unwrap();
+        fs::create_dir_all(cache_dir).unwrap();
+        fs::write(&active_proxy, b"active").unwrap();
+        let orphan = cache_dir.join("orphan-deadbeef-1366x768.mp4");
+        let partial = cache_dir.join("orphan.partial-123-456.mp4");
+        let sidecar = cache_dir.join("notes.txt");
+        fs::write(&orphan, b"orphan").unwrap();
+        fs::write(&partial, b"partial").unwrap();
+        fs::write(&sidecar, b"keep").unwrap();
+
+        let library = vec![Wallpaper {
+            id: copy.id,
+            title: "Active".into(),
+            kind: Kind::Mp4,
+            path: Some(copy.entry_path),
+            favorite: false,
+            width: 3840,
+            height: 2160,
+            fps: Some(60.0),
+            thumbnail: None,
+            proxy_path: Some(active_proxy.clone()),
+        }];
+        let swept = sweep_orphaned_proxies(&library).unwrap();
+        assert_eq!(swept, 1);
+        assert!(!orphan.exists());
+        assert!(active_proxy.is_file());
+        assert!(partial.is_file());
+        assert!(sidecar.is_file());
+    }
+
+    #[test]
+    fn copy_dir_enforces_depth_and_subdir_caps_and_stream_cap() {
+        let _lock = lock_env();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let managed = tmp.path().join("managed_walls");
+        let _env = EnvGuard::enter(&cfg, &managed);
+
+        // Depth cap > MAX_MANAGED_DEPTH.
+        let deep_root = tmp.path().join("deep_web");
+        let mut cur = deep_root.clone();
+        fs::create_dir_all(&cur).unwrap();
+        fs::write(cur.join("index.html"), b"<html></html>").unwrap();
+        for i in 0..=MAX_MANAGED_DEPTH + 1 {
+            cur = cur.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&cur).unwrap();
+        let err = copy_to_managed(&deep_root).unwrap_err().to_string();
+        assert!(err.contains("nesting depth"), "unexpected error: {err}");
+
+        // Dir count cap > MAX_MANAGED_DIRS.
+        let wide_root = tmp.path().join("wide_web");
+        fs::create_dir_all(&wide_root).unwrap();
+        fs::write(wide_root.join("index.html"), b"<html></html>").unwrap();
+        for i in 0..=MAX_MANAGED_DIRS + 1 {
+            fs::create_dir_all(wide_root.join(format!("sub_{i}"))).unwrap();
+        }
+        let err = copy_to_managed(&wide_root).unwrap_err().to_string();
+        assert!(
+            err.contains("subdirectories limit"),
+            "unexpected error: {err}"
+        );
+
+        // Stream-capped copy rejects files larger than cap and removes destination.
+        let src_file = tmp.path().join("oversize.bin");
+        let dst_file = tmp.path().join("oversize_dst.bin");
+        fs::write(&src_file, vec![0u8; 32]).unwrap();
+        assert!(copy_file_verified(&src_file, &dst_file, 16).is_err());
+        assert!(!dst_file.exists());
+    }
+
+    #[test]
+    fn delete_refuses_non_wall_dirs_and_handles_missing_relative_paths() {
+        let _lock = lock_env();
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = tmp.path().join("cfg");
+        let managed = tmp.path().join("managed_walls");
+        fs::create_dir_all(&managed).unwrap();
+        let _env = EnvGuard::enter(&cfg, &managed);
+
+        // Non-`wall-*` subdirectory inside managed_root must be refused.
+        let custom_dir = managed.join("custom-folder");
+        fs::create_dir_all(&custom_dir).unwrap();
+        let custom_file = custom_dir.join("keep.mp4");
+        fs::write(&custom_file, b"keep").unwrap();
+        assert!(delete_managed_wallpaper_path(&custom_file, &[]).is_err());
+        assert!(custom_file.is_file());
+
+        // Non-canonical missing path resolved through existing ancestor cleans up inside root.
+        let src = tmp.path().join("deleted_entry.mp4");
+        fs::write(&src, b"video").unwrap();
+        let copy = copy_to_managed(&src).unwrap();
+        fs::remove_file(&copy.entry_path).unwrap();
+        let anc_sub = copy.root_dir.join("nested");
+        fs::create_dir_all(&anc_sub).unwrap();
+        let aliased_missing = anc_sub
+            .join("..")
+            .join(copy.entry_path.file_name().unwrap());
+        let root_canon = regular_path(&fs::canonicalize(&managed).unwrap());
+        let resolved = resolve_nonexistent_inside_root(&aliased_missing, &root_canon).unwrap();
+        assert!(resolved.is_some());
+        let outcome = delete_managed_wallpaper_path(&copy.entry_path, &[]).unwrap();
+        assert_eq!(outcome, DeleteOutcome::RemovedManaged);
+        assert!(!copy.root_dir.exists());
     }
 }

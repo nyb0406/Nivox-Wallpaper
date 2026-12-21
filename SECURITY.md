@@ -6,7 +6,7 @@ Security updates and bug fixes are provided for the latest **Nivox Wallpaper** r
 
 | Version | Supported |
 | :--- | :--- |
-| Latest release (`v0.1.8`+) | Yes |
+| Latest release (`v0.1.9`+) | Yes |
 | Older releases | Please update to the latest release |
 
 ## Reporting a Vulnerability

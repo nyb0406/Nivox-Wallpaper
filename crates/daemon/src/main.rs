@@ -17,8 +17,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command as Process, Stdio},
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -193,9 +193,20 @@ fn run() -> Result<()> {
         )
     };
     let config_missing = config_path().map(|path| !path.exists()).unwrap_or(false);
-    let config = Config::load()?;
+    let (config, config_loaded_cleanly) = Config::load_with_clean_flag()?;
     if config_missing && let Err(error) = config.save() {
         log_error(&format!("Could not save initial config: {error:#}"));
+    }
+    if config_loaded_cleanly {
+        if let Err(error) = storage::sweep_orphaned_proxies(&config.library) {
+            log_error(&format!("Could not sweep orphaned proxies: {error:#}"));
+        }
+    } else {
+        append_log(
+            "daemon.log",
+            "WARN",
+            "Skipped proxy cache sweep because config.json failed to parse cleanly.",
+        );
     }
     // Register or refresh auto-start when `start_with_windows` is enabled;
     // never silently re-enable if the user explicitly configured `false`.
@@ -292,12 +303,17 @@ fn run() -> Result<()> {
     let mut tray_has_wallpapers = !daemon.config.library.is_empty();
     // Logon storms Explorer with setting/display changes; coalesce the burst
     // into a single engine refresh instead of rebuilding over and over.
+    const MAX_PUMP_MESSAGES: usize = 64;
     let mut refresh_at: Option<Instant> = None;
     while running {
         let mut message = MSG::default();
+        let mut pumped = 0usize;
         // SAFETY: This process owns the message queue and its windows.
         unsafe {
-            while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+            while pumped < MAX_PUMP_MESSAGES
+                && PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool()
+            {
+                pumped += 1;
                 match message.message {
                     WM_QUIT => running = false,
                     shell::REFRESH => {
@@ -401,6 +417,23 @@ fn run() -> Result<()> {
 }
 
 fn log_error(error: &str) {
+    static RECENT_ERRORS: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    const ERROR_LOG_COOLDOWN: Duration = Duration::from_secs(10);
+    let now = Instant::now();
+    let map = RECENT_ERRORS.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(mut guard) = map.lock() {
+        let key: String = error.chars().take(160).collect();
+        if let Some(prev) = guard.get(&key)
+            && now.duration_since(*prev) < ERROR_LOG_COOLDOWN
+        {
+            return;
+        }
+        if guard.len() >= 64 {
+            guard.retain(|_, at| now.duration_since(*at) < ERROR_LOG_COOLDOWN);
+        }
+        guard.insert(key, now);
+    }
+
     append_log("daemon.log", "ERROR", error);
     if let Ok(dir) = config_dir() {
         let _ = fs::create_dir_all(&dir);
@@ -428,7 +461,7 @@ enum Request {
     Pipe(Command, PipeReply),
     Import(Result<(Vec<Wallpaper>, Vec<String>)>, PipeReply),
     SeedResult(SeedOutcome),
-    ProxyReady(proxy::Job, std::result::Result<(), String>),
+    ProxyReady(proxy::Job, std::result::Result<bool, String>),
     Startup(bool),
     Tray(TrayAction),
     Stop,
@@ -627,8 +660,8 @@ struct Daemon {
     hotkey_registered: bool,
     startup: bool,
     proxy_tx: mpsc::Sender<proxy::Job>,
-    proxy_pending: HashSet<PathBuf>,
-    proxy_failed: HashMap<PathBuf, Instant>,
+    proxy_pending: HashMap<PathBuf, (String, Arc<AtomicBool>)>,
+    proxy_failed: HashMap<PathBuf, (String, Instant)>,
     cursor_overlay: Option<overlay::CursorOverlay>,
     media_started: bool,
     next_rotation_at: Option<Instant>,
@@ -669,7 +702,7 @@ impl Daemon {
             hotkey_registered: false,
             startup: config_start_with_windows,
             proxy_tx,
-            proxy_pending: HashSet::new(),
+            proxy_pending: HashMap::new(),
             proxy_failed: HashMap::new(),
             cursor_overlay,
             media_started: false,
@@ -769,6 +802,12 @@ impl Daemon {
         let current = displays();
         let layout_changed = current != self.display_list;
         self.display_list = current;
+        if layout_changed
+            && let Some(ov) = &mut self.cursor_overlay
+            && self.config.cursor.effect != nivox_shared::CursorEffectKind::None
+        {
+            ov.sync_bounds();
+        }
         let status = if self.config.paused {
             "Paused"
         } else {
@@ -852,19 +891,25 @@ impl Daemon {
     fn queue_proxy_jobs(&mut self, jobs: Vec<proxy::Job>) {
         for job in jobs {
             let cache = job.cache.clone();
-            if let Some(retry_at) = self.proxy_failed.get(&cache) {
+            if let Some((_, retry_at)) = self.proxy_failed.get(&cache) {
                 if Instant::now() < *retry_at {
                     continue;
                 }
                 self.proxy_failed.remove(&cache);
             }
-            if !self.proxy_pending.insert(cache.clone()) {
+            if self.proxy_pending.contains_key(&cache) {
                 continue;
             }
+            self.proxy_pending.insert(
+                cache.clone(),
+                (job.wallpaper_id.clone(), job.cancelled.clone()),
+            );
+            let wallpaper_id = job.wallpaper_id.clone();
             if self.proxy_tx.send(job).is_err() {
                 self.proxy_pending.remove(&cache);
                 let retry_at = Instant::now() + Duration::from_secs(600);
-                self.proxy_failed.insert(cache.clone(), retry_at);
+                self.proxy_failed
+                    .insert(cache.clone(), (wallpaper_id, retry_at));
                 log_error(&format!(
                     "Could not queue playback proxy {}.",
                     cache.display()
@@ -873,18 +918,59 @@ impl Daemon {
         }
     }
 
-    fn proxy_finished(&mut self, job: proxy::Job, result: std::result::Result<(), String>) {
+    fn proxy_finished(&mut self, job: proxy::Job, result: std::result::Result<bool, String>) {
         self.proxy_pending.remove(&job.cache);
-        if let Err(error) = result {
-            // Retry the same proxy after a cooldown instead of giving up forever.
-            self.proxy_failed
-                .insert(job.cache.clone(), Instant::now() + Duration::from_secs(600));
-            log_error(&format!(
-                "Playback proxy for {} failed; original video remains active: {error}",
-                job.source.display()
-            ));
+        let built = match result {
+            Ok(built) => built,
+            Err(error) => {
+                if !job.cancelled.load(Ordering::Acquire)
+                    && self.config.wallpaper(&job.wallpaper_id).is_some()
+                {
+                    // Retry the same proxy after a cooldown instead of giving up forever.
+                    self.proxy_failed.insert(
+                        job.cache.clone(),
+                        (
+                            job.wallpaper_id.clone(),
+                            Instant::now() + Duration::from_secs(600),
+                        ),
+                    );
+                    log_error(&format!(
+                        "Playback proxy for {} failed; original video remains active: {error}",
+                        job.source.display()
+                    ));
+                }
+                return;
+            }
+        };
+
+        if !built
+            || job.cancelled.load(Ordering::Acquire)
+            || self.config.wallpaper(&job.wallpaper_id).is_none()
+        {
+            let still_referenced = self
+                .config
+                .library
+                .iter()
+                .any(|other| other.proxy_path.as_deref().is_some_and(|p| p == job.cache));
+            if !still_referenced && job.cache.exists() {
+                let _ = storage::delete_proxy_files(&[job.cache]);
+            }
             return;
         }
+
+        if let Some(item) = self
+            .config
+            .library
+            .iter_mut()
+            .find(|item| item.id == job.wallpaper_id)
+            && item.proxy_path.as_ref() != Some(&job.cache)
+        {
+            item.proxy_path = Some(job.cache.clone());
+            if let Err(err) = self.config.save() {
+                log_error(&format!("Could not persist proxy path: {err:#}"));
+            }
+        }
+
         if !self.proxy_active(&job.wallpaper_id) || self.status != RESUME_MESSAGE {
             return;
         }
@@ -900,8 +986,10 @@ impl Daemon {
                 self.error = None;
             }
             Err(error) => {
-                self.proxy_failed
-                    .insert(job.cache, Instant::now() + Duration::from_secs(600));
+                self.proxy_failed.insert(
+                    job.cache,
+                    (job.wallpaper_id, Instant::now() + Duration::from_secs(600)),
+                );
                 log_error(&format!(
                     "Verified playback proxy could not be opened; keeping the current wallpaper: {error:#}"
                 ));
@@ -1175,6 +1263,12 @@ impl Daemon {
                     self.retry_failures = 0;
                     self.error = None;
                 }
+                for (wid, token) in self.proxy_pending.values() {
+                    if wid == &id {
+                        token.store(true, Ordering::Release);
+                    }
+                }
+                self.proxy_failed.retain(|_, (wid, _)| wid != &id);
                 let proxy_candidates =
                     storage::collect_unreferenced_proxy_paths(&removed, &remaining);
                 if let Some(ref path) = removed.path {
@@ -1475,7 +1569,12 @@ impl Daemon {
         let mut config = self.config.clone();
         let mut accepted = Vec::new();
         for item in items {
-            if library_contains_path(&config.library, item.path.as_deref()) {
+            if library_contains_path(&config.library, item.path.as_deref())
+                || is_duplicate_imported_item(&config.library, &item)
+            {
+                if let Some(path) = item.path.as_deref() {
+                    let _ = storage::delete_managed_wallpaper_path(path, &config.library);
+                }
                 if let Some(path) = item.thumbnail {
                     let _ = fs::remove_file(path);
                 }
@@ -1598,6 +1697,54 @@ fn library_contains_path(library: &[Wallpaper], candidate: Option<&Path>) -> boo
                 .to_string_lossy()
                 .eq_ignore_ascii_case(&candidate)
         })
+    })
+}
+
+fn is_duplicate_imported_item(existing: &[Wallpaper], candidate: &Wallpaper) -> bool {
+    let Some(cand_path) = candidate.path.as_deref() else {
+        return false;
+    };
+    let Some(cand_name) = cand_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Ok(cand_meta) = fs::metadata(cand_path) else {
+        return false;
+    };
+    if !cand_meta.is_file() {
+        return false;
+    }
+    let cand_len = cand_meta.len();
+    let mut cand_hash: Option<String> = None;
+
+    existing.iter().any(|item| {
+        if item.kind != candidate.kind
+            || item.kind.web() && !item.title.eq_ignore_ascii_case(&candidate.title)
+        {
+            return false;
+        }
+        let Some(other_path) = item.path.as_deref() else {
+            return false;
+        };
+        let Some(other_name) = other_path.file_name().and_then(|n| n.to_str()) else {
+            return false;
+        };
+        if !other_name.eq_ignore_ascii_case(cand_name) {
+            return false;
+        }
+        let Ok(other_meta) = fs::metadata(other_path) else {
+            return false;
+        };
+        if !other_meta.is_file() || other_meta.len() != cand_len {
+            return false;
+        }
+        let digest = cand_hash.get_or_insert_with(|| {
+            nivox_shared::updater::sha256_file_cng(cand_path).unwrap_or_default()
+        });
+        if digest.is_empty() {
+            return false;
+        }
+        nivox_shared::updater::sha256_file_cng(other_path)
+            .is_ok_and(|other_digest| other_digest == *digest)
     })
 }
 
@@ -1992,6 +2139,7 @@ fn prepare_item_metadata(
         height: default_h,
         fps: None,
         thumbnail: None,
+        proxy_path: None,
     };
     Ok((item, thumbnail, web_thumb))
 }
@@ -2383,7 +2531,71 @@ mod tests {
             height: 1080,
             fps: None,
             thumbnail: None,
+            proxy_path: None,
         }
+    }
+
+    #[test]
+    fn external_reimport_dedup_detects_matching_managed_file_content() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir_a = tmp.path().join("wall-aaaa");
+        let dir_b = tmp.path().join("wall-bbbb");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let file_a = dir_a.join("cat.mp4");
+        let file_b = dir_b.join("cat.mp4");
+        let diff_file = dir_b.join("dog.mp4");
+        fs::write(&file_a, b"identical-video-payload").unwrap();
+        fs::write(&file_b, b"identical-video-payload").unwrap();
+        fs::write(&diff_file, b"different-video-payload").unwrap();
+
+        let existing = vec![Wallpaper {
+            id: "wall-aaaa".into(),
+            title: "cat".into(),
+            kind: Kind::Mp4,
+            path: Some(file_a),
+            favorite: false,
+            width: 1920,
+            height: 1080,
+            fps: Some(30.0),
+            thumbnail: None,
+            proxy_path: None,
+        }];
+        let dup_candidate = Wallpaper {
+            id: "wall-bbbb".into(),
+            title: "cat".into(),
+            kind: Kind::Mp4,
+            path: Some(file_b),
+            favorite: false,
+            width: 1920,
+            height: 1080,
+            fps: Some(30.0),
+            thumbnail: None,
+            proxy_path: None,
+        };
+        let unique_candidate = Wallpaper {
+            id: "wall-cccc".into(),
+            title: "dog".into(),
+            kind: Kind::Mp4,
+            path: Some(diff_file),
+            favorite: false,
+            width: 1920,
+            height: 1080,
+            fps: Some(30.0),
+            thumbnail: None,
+            proxy_path: None,
+        };
+
+        assert!(is_duplicate_imported_item(&existing, &dup_candidate));
+        assert!(!is_duplicate_imported_item(&existing, &unique_candidate));
+
+        // Verify proxy_failed map prunes entries matching removed wallpaper ID.
+        let mut proxy_failed: HashMap<PathBuf, (String, Instant)> = HashMap::new();
+        proxy_failed.insert(PathBuf::from("a.mp4"), ("wall-aaaa".into(), Instant::now()));
+        proxy_failed.insert(PathBuf::from("b.mp4"), ("wall-bbbb".into(), Instant::now()));
+        proxy_failed.retain(|_, (wid, _)| wid != "wall-aaaa");
+        assert_eq!(proxy_failed.len(), 1);
+        assert!(proxy_failed.contains_key(&PathBuf::from("b.mp4")));
     }
 
     #[test]
