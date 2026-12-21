@@ -1,5 +1,5 @@
 #define AppName "Nivox Wallpaper"
-#define AppVersion "0.1.6"
+#define AppVersion "0.1.7"
 #define AppPublisher "Nayab"
 #define AppURL "https://github.com/nyb0406/Nivox-Wallpaper"
 
@@ -19,6 +19,7 @@ AppUpdatesURL={#AppURL}/releases
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 PrivilegesRequired=lowest
+DirExistsWarning=no
 AllowNoIcons=yes
 WizardStyle=modern
 SetupIconFile=..\assets\brand\nivox_app.ico
@@ -54,6 +55,7 @@ Source: "{#ReleaseDir}\nivox-daemon.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\THIRD-PARTY-NOTICES.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\default-wallpapers\sleepy-cat\*"; DestDir: "{app}\wallpapers\sleepy-cat"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\nivox-studio.exe"
@@ -89,4 +91,21 @@ function InitializeUninstall(): Boolean;
 begin
   StopRunningNivox();
   Result := True;
+end;
+
+procedure CleanStartupRegistration();
+var
+  ResultCode: Integer;
+begin
+  RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Nivox Wallpaper');
+  RegDeleteValue(HKEY_CURRENT_USER, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Nivox');
+  Exec(ExpandConstant('{sys}\schtasks.exe'), '/Delete /TN "\Nivox Wallpaper" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    CleanStartupRegistration();
+  end;
 end;

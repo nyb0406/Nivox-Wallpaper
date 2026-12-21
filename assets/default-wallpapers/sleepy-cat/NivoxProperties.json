@@ -1,0 +1,150 @@
+{
+  "labelKitten": {
+    "type": "label",
+    "value": "Kitten"
+  },
+  "size": {
+    "type": "slider",
+    "value": 32,
+    "min": 0,
+    "max": 100,
+    "step": 1,
+    "text": "Size"
+  },
+  "petting": {
+    "type": "checkbox",
+    "value": true,
+    "text": "Pet the kitten with the cursor",
+    "help": "Stroke the kitten with the cursor: it wakes up, then closes its eyes happily, purrs and leans into your hand. Nivox Wallpaper input must be set to Mouse."
+  },
+  "followEyes": {
+    "type": "checkbox",
+    "value": true,
+    "text": "Eyes follow the cursor",
+    "help": "When the kitten is awake, its eyes follow your cursor around the screen."
+  },
+  "sleepiness": {
+    "type": "slider",
+    "value": 50,
+    "min": 0,
+    "max": 100,
+    "step": 1,
+    "text": "Sleepiness",
+    "help": "How long the kitten naps compared to how long it stays awake. Stroking or clicking it wakes it up."
+  },
+  "breathSpeed": {
+    "type": "slider",
+    "value": 50,
+    "min": 0,
+    "max": 100,
+    "step": 1,
+    "text": "Breathing pace"
+  },
+  "breathDepth": {
+    "type": "slider",
+    "value": 50,
+    "min": 0,
+    "max": 100,
+    "step": 1,
+    "text": "Breathing depth"
+  },
+  "twitches": {
+    "type": "slider",
+    "value": 50,
+    "min": 0,
+    "max": 100,
+    "step": 1,
+    "text": "Dreaming twitches",
+    "help": "How often the ears flick and the paws twitch while the kitten sleeps."
+  },
+  "tailSway": {
+    "type": "slider",
+    "value": 50,
+    "min": 0,
+    "max": 100,
+    "step": 1,
+    "text": "Tail movement"
+  },
+  "zzz": {
+    "type": "checkbox",
+    "value": true,
+    "text": "Sleepy Zzz"
+  },
+  "hearts": {
+    "type": "checkbox",
+    "value": true,
+    "text": "Hearts while purring"
+  },
+  "labelColors": {
+    "type": "label",
+    "value": "Colors"
+  },
+  "coat": {
+    "type": "dropdown",
+    "value": 0,
+    "items": [
+      "British blue",
+      "Ginger tabby",
+      "Brown tabby",
+      "Silver tabby",
+      "Black",
+      "White",
+      "Cream",
+      "Calico",
+      "Tortoiseshell",
+      "Tuxedo",
+      "Siamese",
+      "Custom (Fur color below)"
+    ],
+    "text": "Coat",
+    "help": "Classic cat coats with their stripes and patches. Pick Custom to use the Fur color."
+  },
+  "catColor": {
+    "type": "color",
+    "value": "#8D8F9F",
+    "text": "Fur (Custom coat)",
+    "help": "Used when Coat is set to Custom. Pink ears and nose keep their colour."
+  },
+  "eyeColor": {
+    "type": "color",
+    "value": "#CC7A3D",
+    "text": "Eyes"
+  },
+  "bedColor": {
+    "type": "color",
+    "value": "#F4E1CA",
+    "text": "Bed"
+  },
+  "bgColor": {
+    "type": "color",
+    "value": "#FEFEFE",
+    "text": "Background"
+  },
+  "labelDesktop": {
+    "type": "label",
+    "value": "Desktop"
+  },
+  "iconShade": {
+    "type": "slider",
+    "value": 20,
+    "min": 0,
+    "max": 100,
+    "step": 1,
+    "text": "Icon corner shade",
+    "help": "Softly darkens the top-left corner so the white icon labels stay readable."
+  },
+  "audioReact": {
+    "type": "slider",
+    "value": 50,
+    "min": 0,
+    "max": 100,
+    "step": 1,
+    "text": "Music reactivity",
+    "help": "The tail taps and the ears twitch along with music playing on your PC."
+  },
+  "diagnostics": {
+    "type": "checkbox",
+    "value": false,
+    "text": "Show diagnostics"
+  }
+}

@@ -28,10 +28,12 @@ use std::{
 use anyhow::{Context, Result, bail};
 use nivox_shared::{
     ALL_DISPLAYS, Command, Config, Display, Fps, Kind, RESUME_MESSAGE, Reply, Scaling, Snapshot,
-    Wallpaper, append_log, config_dir, config_path, displays, dpi_awareness, listen, read_message,
+    Wallpaper, append_log, config_dir, config_has_default_match, config_path, displays,
+    dpi_awareness, find_web_info_file, is_web_info_filename, listen, read_message,
     resolve_lively_source, send, set_startup,
     shaders::{MAX_SHADER_BYTES, read_hlsl},
-    startup_enabled, validate_local_file, validate_safe_id, validate_thumbnail_path, write_message,
+    should_auto_register_startup, startup_enabled, storage, validate_local_file, validate_safe_id,
+    validate_thumbnail_path, write_message,
 };
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
@@ -192,12 +194,16 @@ fn run() -> Result<()> {
     };
     let config_missing = config_path().map(|path| !path.exists()).unwrap_or(false);
     let config = Config::load()?;
-    // Re-write the logon task when it already exists so upgraded installs
-    // pick up new task settings without reinstalling.
-    if startup_enabled()
-        && let Err(error) = set_startup(Some(std::env::current_exe()?.as_path()))
+    if config_missing && let Err(error) = config.save() {
+        log_error(&format!("Could not save initial config: {error:#}"));
+    }
+    // Register or refresh auto-start when `start_with_windows` is enabled;
+    // never silently re-enable if the user explicitly configured `false`.
+    if let Ok(exe) = std::env::current_exe()
+        && should_auto_register_startup(&exe, config.start_with_windows)
+        && let Err(error) = set_startup(Some(&exe))
     {
-        log_error(&format!("Could not refresh the logon task: {error:#}"));
+        log_error(&format!("Could not register the logon task: {error:#}"));
     }
     let events = shell::Events::new()?;
     let hwnd = events.window.0;
@@ -245,7 +251,7 @@ fn run() -> Result<()> {
                 }
             }
         })?;
-    let _ = config_missing;
+    let startup_expected = config.start_with_windows;
     let existing_paths: HashSet<String> = config
         .library
         .iter()
@@ -255,17 +261,32 @@ fn run() -> Result<()> {
                 .map(|path| path.to_string_lossy().to_ascii_lowercase())
         })
         .collect();
+    let need_sleepy_cat = !config
+        .seeded_defaults
+        .iter()
+        .any(|slug| slug.eq_ignore_ascii_case("sleepy-cat"));
+    let sleepy_cat_matched =
+        need_sleepy_cat && config_has_default_match(&config.library, "sleepy-cat");
+    let need_examples = !config.seeded_examples;
     let mut daemon = Daemon::new(config, hwnd, proxy_tx);
     daemon.update_hotkey();
     daemon.refresh();
-    thread::spawn(move || startup_endpoint.post(Request::Startup(startup_enabled())));
-    let _ = thread::Builder::new()
-        .name("Nivox Wallpaper seed".into())
-        .spawn(move || {
-            if let Some((items, dir_present)) = seed_example_items(&existing_paths) {
-                seed_endpoint.post(Request::SeedExamples { items, dir_present });
-            }
-        });
+    thread::spawn(move || {
+        startup_endpoint.post(Request::Startup(startup_expected && startup_enabled()));
+    });
+    if need_sleepy_cat || need_examples {
+        let _ = thread::Builder::new()
+            .name("Nivox Wallpaper seed".into())
+            .spawn(move || {
+                let outcome = seed_startup_items(
+                    need_sleepy_cat,
+                    sleepy_cat_matched,
+                    need_examples,
+                    &existing_paths,
+                );
+                seed_endpoint.post(Request::SeedResult(outcome));
+            });
+    }
     let mut running = true;
     let mut tray_paused = false;
     let mut tray_has_wallpapers = !daemon.config.library.is_empty();
@@ -311,8 +332,8 @@ fn run() -> Result<()> {
                         result.and_then(|(items, errors)| daemon.save_import(items, errors));
                     let _ = reply.send(daemon.reply(result));
                 }
-                Request::SeedExamples { items, dir_present } => {
-                    daemon.seed_examples(items, dir_present);
+                Request::SeedResult(outcome) => {
+                    daemon.apply_seed(outcome);
                 }
                 Request::ProxyReady(job, result) => daemon.proxy_finished(job, result),
                 Request::Startup(enabled) => daemon.startup = enabled,
@@ -396,13 +417,17 @@ fn log_error(error: &str) {
 
 type PipeReply = mpsc::SyncSender<Reply>;
 
+struct SeedOutcome {
+    default_item: Option<Wallpaper>,
+    record_sleepy_cat: bool,
+    extra_items: Vec<Wallpaper>,
+    extra_dir_present: bool,
+}
+
 enum Request {
     Pipe(Command, PipeReply),
     Import(Result<(Vec<Wallpaper>, Vec<String>)>, PipeReply),
-    SeedExamples {
-        items: Vec<Wallpaper>,
-        dir_present: bool,
-    },
+    SeedResult(SeedOutcome),
     ProxyReady(proxy::Job, std::result::Result<(), String>),
     Startup(bool),
     Tray(TrayAction),
@@ -614,6 +639,7 @@ struct Daemon {
 
 impl Daemon {
     fn new(config: Config, hwnd: HWND, proxy_tx: mpsc::Sender<proxy::Job>) -> Self {
+        let config_start_with_windows = config.start_with_windows;
         let mut cursor_overlay = overlay::CursorOverlay::new()
             .map_err(|e| log_error(&format!("Cursor overlay init: {e:#}")))
             .ok();
@@ -641,7 +667,7 @@ impl Daemon {
             legacy_shell_request: false,
             hwnd,
             hotkey_registered: false,
-            startup: false,
+            startup: config_start_with_windows,
             proxy_tx,
             proxy_pending: HashSet::new(),
             proxy_failed: HashMap::new(),
@@ -1134,11 +1160,35 @@ impl Daemon {
                     .iter()
                     .position(|item| item.id == id)
                     .context("Wallpaper no longer exists")?;
-                let removed = config.library.remove(index);
-                deleted_thumbnail = removed.thumbnail;
-                config.web_properties.remove(&id);
+                let removed = config.library[index].clone();
+                let remaining: Vec<Wallpaper> = config
+                    .library
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != index)
+                    .map(|(_, w)| w.clone())
+                    .collect();
                 rebuild =
                     config.current == id || config.assignments.values().any(|item| item == &id);
+                if rebuild {
+                    // Release active video/shader/WebView2 handles before deleting managed files.
+                    self.engine.take();
+                    self.retry = None;
+                    self.retry_failures = 0;
+                    self.error = None;
+                }
+                let proxy_candidates =
+                    storage::collect_unreferenced_proxy_paths(&removed, &remaining);
+                if let Some(ref path) = removed.path {
+                    storage::delete_managed_wallpaper_path(path, &remaining)?;
+                }
+                if let Err(err) = storage::delete_proxy_files(&proxy_candidates) {
+                    log_error(&format!("Failed to delete playback-cache proxy: {err:#}"));
+                }
+
+                config.library.remove(index);
+                deleted_thumbnail = removed.thumbnail;
+                config.web_properties.remove(&id);
                 config.assignments.retain(|_, selected| selected != &id);
                 if config.current == id {
                     config.current = config
@@ -1345,8 +1395,9 @@ impl Daemon {
             }
             Command::SetStartup(value) => {
                 set_startup(value.then(std::env::current_exe).transpose()?.as_deref())?;
+                config.start_with_windows = value;
                 self.startup = value;
-                return Ok(None);
+                None
             }
             Command::SetHotkey(value) => {
                 if value && !self.hotkey_registered {
@@ -1437,6 +1488,11 @@ impl Daemon {
         }
         if let Err(error) = config.save() {
             clear_thumbnails(&accepted);
+            for item in &accepted {
+                if let Some(path) = item.path.as_deref() {
+                    let _ = storage::delete_managed_wallpaper_path(path, &self.config.library);
+                }
+            }
             return Err(error);
         }
         self.config = config;
@@ -1458,30 +1514,49 @@ impl Daemon {
         }))
     }
 
-    fn seed_examples(&mut self, items: Vec<Wallpaper>, dir_present: bool) {
-        if !dir_present && items.is_empty() {
-            return;
-        }
+    fn apply_seed(&mut self, outcome: SeedOutcome) {
         let mut config = self.config.clone();
-        let mut accepted = Vec::new();
-        for item in items {
-            if library_contains_path(&config.library, item.path.as_deref()) {
-                if let Some(path) = item.thumbnail {
-                    let _ = fs::remove_file(path);
-                }
-            } else {
-                accepted.push(item.clone());
-                config.library.push(item);
+        let (activated_default, accepted, discarded) = merge_seed_into_config(&mut config, outcome);
+        for item in discarded {
+            if let Some(path) = item.path.as_deref() {
+                let _ = storage::delete_managed_wallpaper_path(path, &config.library);
+            }
+            if let Some(thumb) = item.thumbnail {
+                let _ = fs::remove_file(thumb);
             }
         }
-        config.seeded_examples = true;
         if let Err(error) = config.save() {
             clear_thumbnails(&accepted);
-            log_error(&format!("Could not save seeded example shaders: {error:#}"));
+            for item in &accepted {
+                if let Some(path) = item.path.as_deref() {
+                    let _ = storage::delete_managed_wallpaper_path(path, &self.config.library);
+                }
+            }
+            log_error(&format!("Could not save seeded wallpapers: {error:#}"));
             return;
         }
         self.config = config;
+        if activated_default && !self.config.paused && self.config.has_selection(&self.display_list)
+        {
+            if self.config_needs_media(&self.config) {
+                self.ensure_media();
+            }
+            match Engine::new(&self.config, &self.display_list, self.hwnd) {
+                Ok(mut engine) => {
+                    let jobs = engine.take_proxy_jobs();
+                    self.engine = Some(engine);
+                    self.error = None;
+                    self.queue_proxy_jobs(jobs);
+                }
+                Err(error) => {
+                    let msg = format!("{error:#}");
+                    log_error(&msg);
+                    self.error = Some(msg);
+                }
+            }
+        }
         self.reset_rotation_timer();
+        self.refresh();
         if self.engine.is_none() {
             trim_working_set();
         }
@@ -1534,6 +1609,41 @@ fn clear_thumbnails(items: &[Wallpaper]) {
     }
 }
 
+fn import_single_to_managed(
+    source: &Path,
+    thumb_dir: &Path,
+    media: &mut Option<std::result::Result<video::MediaRuntime, String>>,
+) -> Result<Wallpaper> {
+    let is_web_or_dir = source.is_dir()
+        || is_web_info_filename(source)
+        || Kind::from_path(source).is_ok_and(Kind::web);
+    let is_video = !is_web_or_dir && Kind::from_path(source).is_ok_and(Kind::video);
+    if is_video {
+        let state = media.get_or_insert_with(|| {
+            video::MediaRuntime::start()
+                .context(
+                    "Windows Media Foundation is unavailable. Install the Windows Media Feature Pack to use video wallpapers.",
+                )
+                .map_err(|error| format!("{error:#}"))
+        });
+        if let Err(msg) = state {
+            bail!("{msg}");
+        }
+    } else if !is_web_or_dir && Kind::from_path(source).ok() == Some(Kind::Hlsl) {
+        let valid = validate_local_file(source, Some(MAX_SHADER_BYTES))?;
+        read_hlsl(&valid)?;
+    }
+
+    let managed = storage::copy_to_managed(source)?;
+    match prepare_item_with_id(&managed.entry_path, Some(&managed.id), thumb_dir) {
+        Ok(item) => Ok(item),
+        Err(error) => {
+            let _ = storage::delete_managed_wallpaper_path(&managed.entry_path, &[]);
+            Err(error)
+        }
+    }
+}
+
 fn import_files(paths: Vec<PathBuf>) -> Result<(Vec<Wallpaper>, Vec<String>)> {
     let paths: Vec<PathBuf> = paths
         .into_iter()
@@ -1548,21 +1658,8 @@ fn import_files(paths: Vec<PathBuf>) -> Result<(Vec<Wallpaper>, Vec<String>)> {
     let mut items = Vec::new();
     let mut errors = Vec::new();
     for path in paths {
-        let is_video = !path.is_dir() && Kind::from_path(&path).is_ok_and(Kind::video);
-        if is_video {
-            let state = media.get_or_insert_with(|| {
-                video::MediaRuntime::start()
-                    .context(
-                        "Windows Media Foundation is unavailable. Install the Windows Media Feature Pack to use video wallpapers.",
-                    )
-                    .map_err(|error| format!("{error:#}"))
-            });
-            if let Err(msg) = state {
-                errors.push(format!("Import {}: {msg}", path.display()));
-                continue;
-            }
-        }
-        match prepare_item(&path, &directory).with_context(|| format!("Import {}", path.display()))
+        match import_single_to_managed(&path, &directory, &mut media)
+            .with_context(|| format!("Import {}", path.display()))
         {
             Ok(item) => items.push(item),
             Err(error) => errors.push(format!("{error:#}")),
@@ -1572,6 +1669,121 @@ fn import_files(paths: Vec<PathBuf>) -> Result<(Vec<Wallpaper>, Vec<String>)> {
         bail!("{}", errors.join("\n"));
     }
     Ok((items, errors))
+}
+
+fn locate_default_wallpaper(slug: &str) -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))?;
+    let packaged = exe_dir.join("wallpapers").join(slug);
+    if packaged.is_dir() {
+        return Some(packaged);
+    }
+    // Dev fallback when running directly from target\{debug,release}.
+    let mut cur = exe_dir.as_path();
+    for _ in 0..5 {
+        let dev_candidate = cur.join("assets").join("default-wallpapers").join(slug);
+        if dev_candidate.is_dir() {
+            return Some(dev_candidate);
+        }
+        cur = cur.parent()?;
+    }
+    None
+}
+
+fn seed_startup_items(
+    need_sleepy_cat: bool,
+    sleepy_cat_matched: bool,
+    need_examples: bool,
+    existing_paths: &HashSet<String>,
+) -> SeedOutcome {
+    let mut default_item = None;
+    let mut record_sleepy_cat = sleepy_cat_matched;
+
+    if need_sleepy_cat
+        && !sleepy_cat_matched
+        && let Some(src_dir) = locate_default_wallpaper("sleepy-cat")
+        && let Ok(cfg_dir) = config_dir()
+    {
+        let thumb_dir = cfg_dir.join("thumbnails");
+        if fs::create_dir_all(&thumb_dir).is_ok() {
+            let mut media = None;
+            match import_single_to_managed(&src_dir, &thumb_dir, &mut media) {
+                Ok(item) => {
+                    default_item = Some(item);
+                    record_sleepy_cat = true;
+                }
+                Err(error) => {
+                    log_error(&format!(
+                        "Could not seed default sleepy-cat wallpaper {}: {error:#}",
+                        src_dir.display()
+                    ));
+                }
+            }
+        }
+    }
+
+    let (extra_items, extra_dir_present) = if need_examples {
+        seed_example_items(existing_paths).unwrap_or((Vec::new(), false))
+    } else {
+        (Vec::new(), false)
+    };
+
+    SeedOutcome {
+        default_item,
+        record_sleepy_cat,
+        extra_items,
+        extra_dir_present,
+    }
+}
+
+fn merge_seed_into_config(
+    config: &mut Config,
+    outcome: SeedOutcome,
+) -> (bool, Vec<Wallpaper>, Vec<Wallpaper>) {
+    let was_fresh =
+        config.library.is_empty() && config.current.is_empty() && config.assignments.is_empty();
+    let mut accepted = Vec::new();
+    let mut discarded = Vec::new();
+    let mut activated_default = false;
+
+    if outcome.record_sleepy_cat
+        && !config
+            .seeded_defaults
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("sleepy-cat"))
+    {
+        config.seeded_defaults.push("sleepy-cat".into());
+    }
+
+    if let Some(default_item) = outcome.default_item {
+        if config_has_default_match(&config.library, "sleepy-cat")
+            || library_contains_path(&config.library, default_item.path.as_deref())
+        {
+            discarded.push(default_item);
+        } else {
+            let id = default_item.id.clone();
+            accepted.push(default_item.clone());
+            config.library.push(default_item);
+            if was_fresh {
+                config.current = id;
+                activated_default = true;
+            }
+        }
+    }
+
+    for item in outcome.extra_items {
+        if library_contains_path(&config.library, item.path.as_deref()) {
+            discarded.push(item);
+        } else {
+            accepted.push(item.clone());
+            config.library.push(item);
+        }
+    }
+    if outcome.extra_dir_present {
+        config.seeded_examples = true;
+    }
+    (activated_default, accepted, discarded)
 }
 
 fn seed_example_items(existing_paths: &HashSet<String>) -> Option<(Vec<Wallpaper>, bool)> {
@@ -1588,7 +1800,7 @@ fn seed_example_items(existing_paths: &HashSet<String>) -> Option<(Vec<Wallpaper
         return None;
     }
 
-    // Discover user-supplied wallpapers in `wallpapers/` next to the executable (no bundled shaders).
+    // Discover user-supplied wallpapers in `wallpapers/` next to the executable (skipping bundled sleepy-cat).
     let mut candidates: Vec<PathBuf> = Vec::new();
     let Some(exe_dir) = std::env::current_exe()
         .ok()
@@ -1603,13 +1815,17 @@ fn seed_example_items(existing_paths: &HashSet<String>) -> Option<(Vec<Wallpaper
     if let Ok(entries) = fs::read_dir(&ext_dir) {
         for entry in entries.flatten() {
             let p = entry.path();
-            let is_file_candidate = p.is_file()
-                && (Kind::from_path(&p).is_ok()
-                    || p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.eq_ignore_ascii_case("LivelyInfo.json")));
+            if p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("sleepy-cat"))
+            {
+                continue;
+            }
+            let is_file_candidate =
+                p.is_file() && (Kind::from_path(&p).is_ok() || is_web_info_filename(&p));
             let is_dir_candidate = p.is_dir()
-                && (p.join("LivelyInfo.json").is_file()
+                && (find_web_info_file(&p).is_some()
                     || p.join("index.html").is_file()
                     || p.join("index.htm").is_file());
             if is_file_candidate || is_dir_candidate {
@@ -1622,10 +1838,7 @@ fn seed_example_items(existing_paths: &HashSet<String>) -> Option<(Vec<Wallpaper
     let mut items = Vec::new();
     for candidate in candidates {
         let is_web_candidate = candidate.is_dir()
-            || candidate
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("LivelyInfo.json"))
+            || is_web_info_filename(&candidate)
             || Kind::from_path(&candidate).is_ok_and(Kind::web);
         let (kind, canonical_key) = if is_web_candidate {
             match resolve_lively_source(&candidate) {
@@ -1691,7 +1904,7 @@ fn seed_example_items(existing_paths: &HashSet<String>) -> Option<(Vec<Wallpaper
                     "Example wallpaper thumbnail for {} unavailable (seeding without thumbnail): {error:#}",
                     candidate.display()
                 ));
-                match prepare_item_metadata(&candidate, &thumb_dir) {
+                match prepare_item_metadata(&candidate, None, &thumb_dir) {
                     Ok((item, _, _)) => items.push(item),
                     Err(meta_err) => log_error(&format!(
                         "Could not seed example wallpaper {}: {meta_err:#}",
@@ -1706,15 +1919,12 @@ fn seed_example_items(existing_paths: &HashSet<String>) -> Option<(Vec<Wallpaper
 
 fn prepare_item_metadata(
     path: &Path,
+    custom_id: Option<&str>,
     directory: &Path,
 ) -> Result<(Wallpaper, tempfile::TempPath, Option<PathBuf>)> {
     const MAX_VIDEO_BYTES: u64 = 4 * 1024 * 1024 * 1024;
-    let is_lively_or_web = path.is_dir()
-        || path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("LivelyInfo.json"))
-        || Kind::from_path(path).is_ok_and(Kind::web);
+    let is_lively_or_web =
+        path.is_dir() || is_web_info_filename(path) || Kind::from_path(path).is_ok_and(Kind::web);
 
     let (kind, path, custom_title, web_thumb) = if is_lively_or_web {
         let meta = resolve_lively_source(path)?;
@@ -1759,11 +1969,14 @@ fn prepare_item_metadata(
         .suffix(".png")
         .tempfile_in(directory)?
         .into_temp_path();
-    let id = thumbnail
-        .file_stem()
-        .context("Missing generated ID")?
-        .to_string_lossy()
-        .into_owned();
+    let id = match custom_id {
+        Some(id) if validate_safe_id(id) => id.to_owned(),
+        _ => thumbnail
+            .file_stem()
+            .context("Missing generated ID")?
+            .to_string_lossy()
+            .into_owned(),
+    };
     let (default_w, default_h) = displays()
         .into_iter()
         .find(|d| d.primary)
@@ -1796,23 +2009,41 @@ fn prepare_web_thumbnail(source_image: &Path, dest_png: &Path) -> Result<()> {
 }
 
 fn prepare_item(path: &Path, directory: &Path) -> Result<Wallpaper> {
-    let (mut item, thumbnail, web_thumb) = prepare_item_metadata(path, directory)?;
+    prepare_item_with_id(path, None, directory)
+}
+
+fn prepare_item_with_id(
+    path: &Path,
+    custom_id: Option<&str>,
+    directory: &Path,
+) -> Result<Wallpaper> {
+    let (mut item, thumbnail, web_thumb) = prepare_item_metadata(path, custom_id, directory)?;
     let source = item
         .path
         .as_deref()
         .context("Wallpaper source file is unavailable")?;
+    let final_thumb_path = directory.join(format!("{}.png", item.id));
+    let mut has_thumb = false;
     if item.kind.shader() {
         shader::thumbnail(&item, &thumbnail)?;
-        item.thumbnail = Some(thumbnail.keep()?);
+        has_thumb = true;
     } else if item.kind.web() {
         if let Some(thumb_src) = web_thumb
             && prepare_web_thumbnail(&thumb_src, &thumbnail).is_ok()
         {
-            item.thumbnail = Some(thumbnail.keep()?);
+            has_thumb = true;
         }
     } else {
         (item.width, item.height, item.fps) = video::thumbnail(source, &thumbnail)?;
-        item.thumbnail = Some(thumbnail.keep()?);
+        has_thumb = true;
+    }
+    if has_thumb {
+        if custom_id.is_some() {
+            thumbnail.persist(&final_thumb_path)?;
+            item.thumbnail = Some(final_thumb_path);
+        } else {
+            item.thumbnail = Some(thumbnail.keep()?);
+        }
     }
     Ok(item)
 }
@@ -2136,5 +2367,87 @@ impl Engine {
             }
         }
         Ok(drew)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_sleepy_cat(id: &str, path: &str) -> Wallpaper {
+        Wallpaper {
+            id: id.into(),
+            title: "Sleepy Cat".into(),
+            kind: Kind::Web,
+            path: Some(PathBuf::from(path)),
+            favorite: false,
+            width: 1920,
+            height: 1080,
+            fps: None,
+            thumbnail: None,
+        }
+    }
+
+    #[test]
+    fn sleepy_cat_seeding_runs_once_deduplicates_and_never_resurrects() {
+        // 1. Fresh config activates sleepy-cat and records seeded_defaults.
+        let mut fresh = Config::default();
+        let (activated, accepted, discarded) = merge_seed_into_config(
+            &mut fresh,
+            SeedOutcome {
+                default_item: Some(sample_sleepy_cat(
+                    "wall-cat1",
+                    r"C:\Users\Test\AppData\Local\Nivox\wallpapers\wall-cat1\index.html",
+                )),
+                record_sleepy_cat: true,
+                extra_items: Vec::new(),
+                extra_dir_present: false,
+            },
+        );
+        assert!(activated);
+        assert_eq!(accepted.len(), 1);
+        assert!(discarded.is_empty());
+        assert_eq!(fresh.current, "wall-cat1");
+        assert_eq!(fresh.seeded_defaults, vec!["sleepy-cat"]);
+
+        // 2. Deleting sleepy-cat keeps seeded_defaults intact -> future startup skips seeding.
+        fresh.library.clear();
+        fresh.current.clear();
+        let need_sleepy_cat = !fresh
+            .seeded_defaults
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("sleepy-cat"));
+        assert!(!need_sleepy_cat);
+
+        // 3. Existing config with legacy sleepy-cat matches without duplicating.
+        let mut existing = Config::default();
+        existing.library.push(sample_sleepy_cat(
+            "wall-old",
+            r"C:\Users\Test\Saved-Wallpapers\sleepy-cat\index.html",
+        ));
+        existing.current = "wall-old".into();
+        let need = !existing
+            .seeded_defaults
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("sleepy-cat"));
+        let matched = need && config_has_default_match(&existing.library, "sleepy-cat");
+        assert!(matched);
+        let (activated_existing, accepted_existing, discarded_existing) = merge_seed_into_config(
+            &mut existing,
+            SeedOutcome {
+                default_item: Some(sample_sleepy_cat(
+                    "wall-dup",
+                    r"C:\Users\Test\AppData\Local\Nivox\wallpapers\wall-dup\index.html",
+                )),
+                record_sleepy_cat: true,
+                extra_items: Vec::new(),
+                extra_dir_present: false,
+            },
+        );
+        assert!(!activated_existing);
+        assert!(accepted_existing.is_empty());
+        assert_eq!(discarded_existing.len(), 1);
+        assert_eq!(existing.library.len(), 1);
+        assert_eq!(existing.seeded_defaults, vec!["sleepy-cat"]);
     }
 }

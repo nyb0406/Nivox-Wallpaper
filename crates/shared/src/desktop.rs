@@ -288,10 +288,37 @@ fn register_scheduled_task(validated_exe: &Path) -> anyhow::Result<()> {
 }
 
 pub fn startup_enabled() -> bool {
+    if cfg!(test) {
+        return false;
+    }
     task_exists() || has_run_startup_value(APP_NAME)
 }
 
+/// Returns `true` when daemon startup should automatically register or refresh
+/// Windows auto-start without overriding an explicit user `false` or polluting
+/// local Cargo `target\debug\` / test binaries.
+pub fn should_auto_register_startup(exe: &Path, start_with_windows: bool) -> bool {
+    if cfg!(test) || !start_with_windows {
+        return false;
+    }
+    !is_dev_or_test_exe(exe)
+}
+
+fn is_dev_or_test_exe(exe: &Path) -> bool {
+    let norm = exe
+        .to_string_lossy()
+        .to_ascii_lowercase()
+        .replace('/', "\\");
+    norm.contains("\\target\\debug\\")
+        || norm.contains("\\target\\release\\")
+        || norm.contains("\\target\\llvm-cov-target\\")
+        || norm.contains("\\deps\\")
+}
+
 pub fn set_startup(exe: Option<&Path>) -> anyhow::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
     if let Some(exe) = exe {
         let validated_exe =
             crate::validate_local_file(exe, None).context("Invalid startup executable path")?;
@@ -365,5 +392,25 @@ mod tests {
     fn current_user_sid_resolves_valid_sid() {
         let sid = current_user_sid().expect("current_user_sid should succeed on Windows");
         assert!(sid.starts_with("S-1-"), "unexpected SID format: {sid}");
+    }
+
+    #[test]
+    fn startup_auto_register_skips_disabled_and_dev_builds() {
+        let installed =
+            Path::new(r"C:\Users\Alice\AppData\Local\Programs\Nivox Wallpaper\nivox-daemon.exe");
+        let debug_bin = Path::new(r"C:\repo\target\debug\nivox-daemon.exe");
+        let release_bin = Path::new(r"C:\repo\target\release\nivox-daemon.exe");
+        let deps_bin = Path::new(r"C:\repo\target\release\deps\nivox_shared-1234.exe");
+
+        assert!(is_dev_or_test_exe(debug_bin));
+        assert!(is_dev_or_test_exe(release_bin));
+        assert!(is_dev_or_test_exe(deps_bin));
+        assert!(!is_dev_or_test_exe(installed));
+        // Under `cfg!(test)`, OS startup registration checks always return false.
+        assert!(!startup_enabled());
+        assert!(!should_auto_register_startup(installed, true));
+        assert!(!should_auto_register_startup(installed, false));
+        assert!(set_startup(Some(installed)).is_ok());
+        assert!(set_startup(None).is_ok());
     }
 }

@@ -2,6 +2,8 @@ Nivox's source code is licensed under MIT (originally forked from M7Wallpaper). 
 
 Microsoft's DirectX Shader Compiler (DXC) is not bundled with the installer or portable zip. Users who want HLSL shader compilation can provide dxc.exe (with dxcompiler.dll and dxil.dll) via the Windows SDK, PATH, or tools/dxc/.
 
+The bundled "Sleepy Cat" interactive HTML wallpaper (assets/default-wallpapers/sleepy-cat/) is maintained and distributed by Nayab Kauser under the repository MIT license.
+
 ---
 
 accesskit 0.25.2 (MIT OR Apache-2.0):

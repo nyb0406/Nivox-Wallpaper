@@ -1,0 +1,26 @@
+{
+  "AppVersion": "2.2.1.0",
+  "Title": "Sleepy Cat",
+  "Thumbnail": "thumbnail.jpg",
+  "Preview": "preview.gif",
+  "Desc": "A tiny cartoon kitten in its bed takes turns napping and waking up: awake, its eyes follow your cursor, and it purrs when you pet it.",
+  "Author": "Nayab Kauser",
+  "License": "",
+  "Contact": "",
+  "Type": 1,
+  "FileName": "index.html",
+  "Arguments": "--audio",
+  "IsAbsolutePath": false,
+  "Id": "sleepy-cat",
+  "Tags": [
+    "cat",
+    "kitten",
+    "cute",
+    "cartoon",
+    "sleeping",
+    "minimal",
+    "cozy",
+    "interactive"
+  ],
+  "Version": 2
+}

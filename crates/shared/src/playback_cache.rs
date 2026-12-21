@@ -1,4 +1,4 @@
-use crate::config_dir;
+use crate::storage::playback_cache_dir;
 use std::{
     collections::hash_map::DefaultHasher,
     fs,
@@ -8,6 +8,16 @@ use std::{
 };
 
 pub fn proxy_path(
+    source: &Path,
+    source_dims: [u32; 2],
+    target_dims: [u32; 2],
+) -> Option<(PathBuf, u32, u32)> {
+    let directory = playback_cache_dir().ok()?;
+    proxy_path_in(&directory, source, source_dims, target_dims)
+}
+
+pub(crate) fn proxy_path_in(
+    directory: &Path,
     source: &Path,
     [source_width, source_height]: [u32; 2],
     [target_width, target_height]: [u32; 2],
@@ -43,7 +53,6 @@ pub fn proxy_path(
     width.hash(&mut hasher);
     height.hash(&mut hasher);
     let key = hasher.finish();
-    let directory = config_dir().ok()?.join("playback-cache");
     let cache = directory.join(format!("{key:016x}-{width}x{height}.mp4"));
     Some((cache, width, height))
 }

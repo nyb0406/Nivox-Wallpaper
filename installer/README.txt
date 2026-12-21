@@ -1,4 +1,4 @@
-Nivox Wallpaper v0.1.6 (Windows x64)
+Nivox Wallpaper v0.1.7 (Windows x64)
 ====================================
 
 How to Run
@@ -9,10 +9,10 @@ How to Run
 
 Adding Custom Wallpapers
 ------------------------
-- Drop your own video files (.mp4, .webm, .mkv), shaders (.wgsl, .hlsl),
-  or Lively HTML wallpaper folders (containing index.html / LivelyInfo.json)
-  into the "wallpapers\" folder next to nivox-studio.exe,
-  or use "+ Add Wallpaper" inside Studio.
+- Sleepy Cat (HTML/Lively) is included as a built-in default wallpaper under "wallpapers\sleepy-cat\"
+  and is automatically copied into your managed library on first launch.
+- Use "+ Add Wallpaper" or drag-and-drop files/folders into Studio to import MP4, WebM, MKV,
+  WGSL, HLSL, or HTML/Lively wallpapers (auto-copied into %LOCALAPPDATA%\Nivox\wallpapers\).
 - Your configuration, thumbnails, logs, and Lively customisations are stored in:
   %APPDATA%\Nivox\
 

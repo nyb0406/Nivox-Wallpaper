@@ -3,14 +3,13 @@ members = ["crates/shared", "crates/daemon", "crates/studio"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.6"
+version = "0.1.7"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
 authors = ["Nayab"]
 description = "Nivox Wallpaper — Lightweight pure-Rust live wallpaper studio for Windows"
 repository = "https://github.com/nyb0406/Nivox-Wallpaper"
-homepage = "https://github.com/nyb0406/Nivox-Wallpaper"
 
 [workspace.dependencies]
 anyhow = "1"

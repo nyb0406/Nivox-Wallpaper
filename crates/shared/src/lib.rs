@@ -15,13 +15,16 @@ use interprocess::local_socket::{
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 mod desktop;
-pub use desktop::{Display, displays, dpi_awareness, set_startup, startup_enabled};
+pub use desktop::{
+    Display, displays, dpi_awareness, set_startup, should_auto_register_startup, startup_enabled,
+};
 pub mod cursor;
 pub use cursor::{CURSOR_COLOR_PRESETS, CursorEffectKind, CursorSettings, OverlayScope};
 pub mod diagnostics;
 pub mod effects;
 pub mod playback_cache;
 pub mod shaders;
+pub mod storage;
 pub mod updater;
 
 pub const PIPE_NAME: &str = "nivox_ipc";
@@ -191,26 +194,44 @@ pub struct LivelyMeta {
     pub thumbnail: Option<PathBuf>,
 }
 
-/// Resolve a Lively folder, `LivelyInfo.json`, or `.html`/`.htm` file into its
-/// validated local entry HTML file and optional Lively metadata (`Title`, thumbnail).
+const INFO_JSON_NAMES: [&str; 2] = ["NivoxInfo.json", "LivelyInfo.json"];
+const PROPS_JSON_NAMES: [&str; 2] = ["NivoxProperties.json", "LivelyProperties.json"];
+
+pub fn is_web_info_filename(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| INFO_JSON_NAMES.iter().any(|k| n.eq_ignore_ascii_case(k)))
+}
+
+pub fn find_web_info_file(folder: &Path) -> Option<PathBuf> {
+    INFO_JSON_NAMES
+        .iter()
+        .map(|name| folder.join(name))
+        .find(|p| p.is_file())
+}
+
+pub fn find_web_props_file(folder: &Path) -> Option<PathBuf> {
+    PROPS_JSON_NAMES
+        .iter()
+        .map(|name| folder.join(name))
+        .find(|p| p.is_file())
+}
+
+/// Resolve a Lively/Nivox web folder, `NivoxInfo.json`/`LivelyInfo.json`, or `.html`/`.htm` file
+/// into its validated local entry HTML file and optional metadata (`Title`, thumbnail).
 pub fn resolve_lively_source(path: &Path) -> Result<LivelyMeta> {
     const MAX_LIVELY_JSON_BYTES: u64 = 512 * 1024;
     let (folder, info_path, explicit_entry) = if path.is_dir() {
-        let info = path.join("LivelyInfo.json");
         (
             path.to_path_buf(),
-            info.is_file().then_some(info),
+            find_web_info_file(path),
             None::<PathBuf>,
         )
-    } else if path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("LivelyInfo.json"))
-    {
+    } else if is_web_info_filename(path) {
         let validated_info = validate_local_file(path, Some(MAX_LIVELY_JSON_BYTES))?;
         let folder = validated_info
             .parent()
-            .context("LivelyInfo.json must reside inside a folder")?
+            .context("Info JSON must reside inside a folder")?
             .to_path_buf();
         (folder, Some(validated_info), None)
     } else {
@@ -222,9 +243,11 @@ pub fn resolve_lively_source(path: &Path) -> Result<LivelyMeta> {
             .parent()
             .context("HTML file must reside inside a folder")?
             .to_path_buf();
-        let sibling_info = folder.join("LivelyInfo.json");
-        let info = sibling_info.is_file().then_some(sibling_info);
-        (folder, info, Some(validated_entry))
+        (
+            folder.clone(),
+            find_web_info_file(&folder),
+            Some(validated_entry),
+        )
     };
 
     let folder_canon = regular_path(
@@ -396,7 +419,9 @@ fn read_ordered_lively_entries(entry_path: &Path) -> Vec<(String, serde_json::Va
     let Some(folder) = entry_path.parent() else {
         return Vec::new();
     };
-    let props_path = folder.join("LivelyProperties.json");
+    let Some(props_path) = find_web_props_file(folder) else {
+        return Vec::new();
+    };
     let Ok(valid) = validate_local_file(&props_path, Some(MAX_PROPS_BYTES)) else {
         return Vec::new();
     };
@@ -631,6 +656,9 @@ pub struct Config {
     /// Whether bundled example shaders have been seeded on initial setup.
     #[serde(default)]
     pub seeded_examples: bool,
+    /// Built-in default wallpaper slugs that have already been seeded once (never resurrected).
+    #[serde(default)]
+    pub seeded_defaults: Vec<String>,
     /// Automatically check, download, and install verified GitHub updates on Studio launch.
     #[serde(default)]
     pub auto_update: bool,
@@ -649,6 +677,9 @@ pub struct Config {
     /// Optional automatic wallpaper rotation (disabled by default).
     #[serde(default)]
     pub rotation: RotationSettings,
+    /// Launch Nivox Wallpaper automatically when Windows starts (default on).
+    #[serde(default = "default_true")]
+    pub start_with_windows: bool,
 }
 
 fn default_true() -> bool {
@@ -675,12 +706,14 @@ impl Default for Config {
             pause_fullscreen: true,
             pause_battery: false,
             seeded_examples: false,
+            seeded_defaults: Vec::new(),
             auto_update: false,
             diagnostics_enabled: false,
             diagnostics_prompt_shown: true,
             cursor: CursorSettings::default(),
             web_properties: BTreeMap::new(),
             rotation: RotationSettings::default(),
+            start_with_windows: true,
         }
     }
 }
@@ -751,21 +784,48 @@ impl Config {
 
     pub fn load() -> Result<Self> {
         let path = config_path()?;
-        let mut config = match File::open(&path) {
+        Self::load_from_path(&path, startup_enabled, true)
+    }
+
+    fn load_from_path(
+        path: &Path,
+        os_startup_enabled: impl FnOnce() -> bool,
+        persist_on_change: bool,
+    ) -> Result<Self> {
+        let mut needs_startup_migration_save = false;
+        let mut config = match File::open(path) {
             Ok(file) => {
                 let over_limit = file
                     .metadata()
                     .is_ok_and(|meta| meta.len() > 16 * 1024 * 1024);
                 if over_limit {
-                    let _ = fs::copy(&path, path.with_extension("json.corrupt"));
+                    let _ = fs::copy(path, path.with_extension("json.corrupt"));
                     Self::default()
                 } else {
-                    match serde_json::from_reader(file) {
-                        Ok(config) => config,
+                    match serde_json::from_reader::<_, serde_json::Value>(file) {
+                        Ok(value) => {
+                            let has_startup_key = value
+                                .as_object()
+                                .is_some_and(|obj| obj.contains_key("start_with_windows"));
+                            match serde_json::from_value::<Self>(value) {
+                                Ok(mut cfg) => {
+                                    if !has_startup_key {
+                                        // Preserve existing v0.1.6 user startup state when key is absent.
+                                        cfg.start_with_windows = os_startup_enabled();
+                                        needs_startup_migration_save = true;
+                                    }
+                                    cfg
+                                }
+                                Err(_) => {
+                                    let _ = fs::copy(path, path.with_extension("json.corrupt"));
+                                    Self::default()
+                                }
+                            }
+                        }
                         Err(_) => {
                             // A damaged settings file must never keep the daemon from
                             // starting; back it up and continue with defaults.
-                            let _ = fs::copy(&path, path.with_extension("json.corrupt"));
+                            let _ = fs::copy(path, path.with_extension("json.corrupt"));
                             Self::default()
                         }
                     }
@@ -775,8 +835,9 @@ impl Config {
             Err(error) => return Err(error).with_context(|| format!("Open {}", path.display())),
         };
         let sanitized = config.sanitize();
-        let changed = config.remove_starter_wallpapers() || sanitized;
-        if changed {
+        let changed =
+            config.remove_starter_wallpapers() || sanitized || needs_startup_migration_save;
+        if changed && persist_on_change {
             config.save()?;
         }
         Ok(config)
@@ -895,6 +956,11 @@ impl Config {
             changed = true;
         }
         if self.rotation.clamp() {
+            changed = true;
+        }
+        let before_defaults = self.seeded_defaults.len();
+        self.seeded_defaults.retain(|slug| validate_safe_id(slug));
+        if self.seeded_defaults.len() != before_defaults {
             changed = true;
         }
         changed
@@ -1250,6 +1316,32 @@ pub fn build_support_report(version: &str, snapshot: Option<&Snapshot>) -> Strin
     }
 
     redact_user_paths(&out)
+}
+
+fn normalize_alnum_lower(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Returns true if `library` already contains an entry matching `default_slug`
+/// (e.g. `"sleepy-cat"` matches title `"Sleepy Cat"` or folder `sleepy-cat`).
+pub fn config_has_default_match(library: &[Wallpaper], default_slug: &str) -> bool {
+    let target = normalize_alnum_lower(default_slug);
+    if target.is_empty() {
+        return false;
+    }
+    library.iter().any(|item| {
+        if normalize_alnum_lower(&item.id) == target || normalize_alnum_lower(&item.title) == target {
+            return true;
+        }
+        item.path.as_deref().is_some_and(|p| {
+            p.components().any(|c| {
+                matches!(c, Component::Normal(s) if normalize_alnum_lower(&s.to_string_lossy()) == target)
+            })
+        })
+    })
 }
 
 /// Strip Windows verbatim (`\\?\`) and verbatim UNC prefixes for clean paths.
@@ -1851,5 +1943,129 @@ mod tests {
         // Fewer than 2 favorites -> None when favorites_only=true
         cfg.library[2].favorite = false;
         assert_eq!(cfg.next_rotation_id(0), None);
+    }
+
+    #[test]
+    fn legacy_v016_config_deserializes_with_external_paths_and_empty_seeded_defaults() {
+        let legacy_json = r#"{
+            "library": [{
+                "id": "wall-ext1",
+                "title": "Sleepy Cat",
+                "kind": "Web",
+                "path": "C:\\Users\\Alice\\Saved-Wallpapers\\sleepy-cat\\index.html",
+                "favorite": false,
+                "width": 1920,
+                "height": 1080,
+                "fps": null,
+                "thumbnail": null
+            }],
+            "current": "wall-ext1",
+            "assignments": {},
+            "paused": false,
+            "muted": false,
+            "volume": 80
+        }"#;
+        let mut cfg: Config = serde_json::from_str(legacy_json).unwrap();
+        cfg.sanitize();
+        assert!(cfg.seeded_defaults.is_empty());
+        assert!(!cfg.auto_update);
+        assert_eq!(cfg.library.len(), 1);
+        assert_eq!(
+            cfg.library[0].path.as_deref(),
+            Some(Path::new(
+                r"C:\Users\Alice\Saved-Wallpapers\sleepy-cat\index.html"
+            ))
+        );
+        assert!(config_has_default_match(&cfg.library, "sleepy-cat"));
+    }
+
+    #[test]
+    fn nivox_info_and_properties_resolve_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("index.html"),
+            "<html><body>cat</body></html>",
+        )
+        .unwrap();
+        fs::write(dir.path().join("thumbnail.jpg"), b"fakejpg").unwrap();
+        fs::write(
+            dir.path().join("NivoxInfo.json"),
+            r#"{"Title":"Sleepy Cat","FileName":"index.html","Thumbnail":"thumbnail.jpg"}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("NivoxProperties.json"),
+            r#"{"size":{"type":"slider","value":32,"min":0,"max":100,"step":1,"text":"Size"}}"#,
+        )
+        .unwrap();
+
+        let meta = resolve_lively_source(dir.path()).unwrap();
+        assert_eq!(meta.title.as_deref(), Some("Sleepy Cat"));
+        assert!(meta.entry.ends_with("index.html"));
+        assert!(
+            meta.thumbnail
+                .as_deref()
+                .unwrap()
+                .ends_with("thumbnail.jpg")
+        );
+
+        let schema = read_lively_property_schema(&meta.entry);
+        assert_eq!(schema.len(), 1);
+        assert_eq!(schema[0].key, "size");
+        assert_eq!(schema[0].label, "Size");
+    }
+
+    #[test]
+    fn start_with_windows_defaults_true_keeps_auto_update_false_and_respects_explicit_false() {
+        let empty_cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(empty_cfg.start_with_windows);
+        assert!(!empty_cfg.auto_update);
+
+        let default_cfg = Config::default();
+        assert!(default_cfg.start_with_windows);
+        assert!(!default_cfg.auto_update);
+
+        let mut disabled_cfg: Config =
+            serde_json::from_str(r#"{"start_with_windows":false}"#).unwrap();
+        assert!(!disabled_cfg.start_with_windows);
+        assert!(!disabled_cfg.auto_update);
+        disabled_cfg.sanitize();
+        assert!(!disabled_cfg.start_with_windows);
+        assert!(!disabled_cfg.auto_update);
+    }
+
+    #[test]
+    fn config_load_missing_defaults_true_while_existing_omitted_key_preserves_os_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_file = tmp.path().join("config.json");
+
+        // 1. Missing config.json -> default true, auto_update false.
+        let fresh = Config::load_from_path(&cfg_file, || false, false).unwrap();
+        assert!(fresh.start_with_windows);
+        assert!(!fresh.auto_update);
+
+        // 2. Existing v0.1.6 config.json omitting start_with_windows preserves OS off (false).
+        fs::write(&cfg_file, r#"{"library":[],"volume":80}"#).unwrap();
+        let migrated_off = Config::load_from_path(&cfg_file, || false, false).unwrap();
+        assert!(!migrated_off.start_with_windows);
+        assert!(!migrated_off.auto_update);
+
+        // 3. Explicit false stays false even if OS startup reports true.
+        fs::write(
+            &cfg_file,
+            r#"{"start_with_windows":false,"auto_update":false}"#,
+        )
+        .unwrap();
+        let explicit_off = Config::load_from_path(&cfg_file, || true, false).unwrap();
+        assert!(!explicit_off.start_with_windows);
+
+        // 4. Explicit true stays true even if OS startup reports false.
+        fs::write(
+            &cfg_file,
+            r#"{"start_with_windows":true,"auto_update":false}"#,
+        )
+        .unwrap();
+        let explicit_on = Config::load_from_path(&cfg_file, || false, false).unwrap();
+        assert!(explicit_on.start_with_windows);
     }
 }

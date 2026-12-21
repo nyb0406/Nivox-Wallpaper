@@ -797,10 +797,10 @@ mod tests {
                 }
             ]
         }"#;
-        let current = Version::parse("0.1.6").unwrap();
+        let current = Version::parse("0.1.7").unwrap();
         let candidate = parse_release_candidate(payload, current)
             .unwrap()
-            .expect("v0.2.0 should be newer than 0.1.6");
+            .expect("v0.2.0 should be newer than 0.1.7");
         assert_eq!(candidate.version.to_string(), "0.2.0");
         assert_eq!(candidate.installer.name, INSTALLER_ASSET_NAME);
         assert_eq!(candidate.checksum.name, CHECKSUM_ASSET_NAME);
