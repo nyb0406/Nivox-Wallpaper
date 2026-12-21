@@ -1,0 +1,89 @@
+name: Bug Report
+description: Report a crash, rendering issue, or unexpected behavior in Nivox Wallpaper
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug in **Nivox Wallpaper**! Please fill out the details below so we can reproduce it cleanly.
+
+  - type: input
+    id: version
+    attributes:
+      label: Nivox Wallpaper Version
+      description: Version shown in the Studio window or release download (e.g., v0.1.6).
+      placeholder: "v0.1.6"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install_type
+    attributes:
+      label: Installation Type
+      options:
+        - "Installer (Nivox-Wallpaper-Setup.exe)"
+        - "Portable archive (win64.zip)"
+        - "Built from source (cargo build --release)"
+    validations:
+      required: true
+
+  - type: input
+    id: windows_version
+    attributes:
+      label: Windows Version & Build
+      description: Run `winver` to check your build number.
+      placeholder: "Windows 11 24H2 (Build 26100)"
+    validations:
+      required: true
+
+  - type: input
+    id: gpu_driver
+    attributes:
+      label: GPU & Driver Version
+      description: Display adapter and driver version from Task Manager or Device Manager.
+      placeholder: "e.g. NVIDIA RTX 4060 / Driver 566.xx (or Intel Iris Xe)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: wallpaper_type
+    attributes:
+      label: Active Wallpaper / Feature Type
+      options:
+        - Video (MP4 / WebM / MKV)
+        - WGSL Shader
+        - HLSL Shader
+        - HTML / Lively Web Wallpaper
+        - Cursor Effects / Studio UI Only
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: Steps to Reproduce
+      description: Exact steps to trigger the issue.
+      placeholder: |
+        1. Open Nivox Wallpaper Studio
+        2. Apply...
+        3. Switch to...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs Actual Behavior
+      description: What did you expect to happen, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Log Snippet (Optional — Redact Personal Paths)
+      description: |
+        Copy relevant lines from `%APPDATA%\Nivox\logs\daemon.log` (or `studio.log`).
+        **Please strip any personal usernames, folder paths, or private media filenames before pasting.**
+      render: text
