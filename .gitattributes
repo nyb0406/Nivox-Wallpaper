@@ -1,2 +1,2 @@
-assets/default-wallpapers/** linguist-vendored=true linguist-generated=true
-assets/default-wallpapers/sleepy-cat/index.html linguist-vendored=true linguist-generated=true
+assets/default-wallpapers/** linguist-vendored linguist-generated=true linguist-detectable=false
+assets/default-wallpapers/sleepy-cat/index.html linguist-vendored linguist-generated=true linguist-detectable=false
