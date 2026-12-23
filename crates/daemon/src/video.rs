@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use nivox_shared::{Config, Scaling, Wallpaper};
+use nivox_shared::{Config, Scaling, Wallpaper, sanitize_brightness};
 use windows::{
     Win32::{
         Foundation::{E_POINTER, HMODULE, HWND, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK},
@@ -507,6 +507,7 @@ fn swapchain_dimensions(target_w: u32, target_h: u32, vid_w: u32, vid_h: u32) ->
 const VIDEO_QUAD_HLSL: &str = r#"
 cbuffer Params : register(b0) {
     float4 uv_rect;
+    float4 brightness_pad;
 };
 struct VSOut {
     float4 pos : SV_Position;
@@ -533,7 +534,8 @@ VSOut vs_main(uint id : SV_VertexID) {
 Texture2D tex0 : register(t0);
 SamplerState samp0 : register(s0);
 float4 ps_main(VSOut i) : SV_Target {
-    return float4(tex0.Sample(samp0, i.uv).rgb, 1.0);
+    float3 rgb = saturate(tex0.Sample(samp0, i.uv).rgb * brightness_pad.x);
+    return float4(rgb, 1.0);
 }
 "#;
 
@@ -602,12 +604,12 @@ impl QuadBlitter {
             let ps = ps.context("Missing quad pixel shader")?;
 
             let cb_desc = D3D11_BUFFER_DESC {
-                ByteWidth: 16,
+                ByteWidth: 32,
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                 ..Default::default()
             };
-            let initial = [0.0f32, 0.0, 1.0, 1.0];
+            let initial = [0.0f32, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
             let init_data = D3D11_SUBRESOURCE_DATA {
                 pSysMem: initial.as_ptr().cast(),
                 ..Default::default()
@@ -688,6 +690,7 @@ impl QuadBlitter {
         srv: &ID3D11ShaderResourceView,
         dst: RECT,
         src: MFVideoNormalizedRect,
+        brightness: f32,
     ) {
         let viewport = D3D11_VIEWPORT {
             TopLeftX: dst.left as f32,
@@ -697,10 +700,19 @@ impl QuadBlitter {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
-        let uv_rect = [src.left, src.top, src.right, src.bottom];
+        let params = [
+            src.left,
+            src.top,
+            src.right,
+            src.bottom,
+            sanitize_brightness(brightness),
+            0.0,
+            0.0,
+            0.0,
+        ];
         // SAFETY: All pipeline resources belong to `context`'s device and stay bound only for `Draw`.
         unsafe {
-            context.UpdateSubresource(&self.cb, 0, None, uv_rect.as_ptr().cast(), 0, 0);
+            context.UpdateSubresource(&self.cb, 0, None, params.as_ptr().cast(), 0, 0);
             context.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             context.RSSetViewports(Some(&[viewport]));
             context.IASetInputLayout(None);
@@ -708,6 +720,7 @@ impl QuadBlitter {
             context.VSSetShader(&self.vs, None);
             context.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
             context.PSSetShader(&self.ps, None);
+            context.PSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
             context.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
             context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             context.Draw(4, 0);
@@ -728,6 +741,7 @@ pub struct DesktopVideo {
     last_timestamp: Option<i64>,
     sound: (bool, u8),
     scaling: Option<Scaling>,
+    last_brightness: f32,
     audio_output: bool,
     paused: bool,
     occluded_paused: bool,
@@ -779,6 +793,7 @@ impl DesktopVideo {
                 None,
             )?
         };
+        let brightness = sanitize_brightness(config.brightness);
         let mut video = Self {
             hwnd,
             source,
@@ -790,6 +805,7 @@ impl DesktopVideo {
             last_timestamp: None,
             sound,
             scaling: None,
+            last_brightness: brightness,
             audio_output,
             paused: false,
             occluded_paused: false,
@@ -797,7 +813,7 @@ impl DesktopVideo {
             occluded_logged: false,
             rtvs: [None, None],
         };
-        video.present_frame(first_ts, config.scaling, true)?;
+        video.present_frame(first_ts, config.scaling, true, brightness)?;
         Ok(video)
     }
 
@@ -855,7 +871,13 @@ impl DesktopVideo {
         Ok(view)
     }
 
-    fn present_frame(&mut self, timestamp: i64, scaling: Scaling, blocking: bool) -> Result<()> {
+    fn present_frame(
+        &mut self,
+        timestamp: i64,
+        scaling: Scaling,
+        blocking: bool,
+        brightness: f32,
+    ) -> Result<()> {
         let (w, h) = self.source.dimensions().unwrap_or(self.video_size);
         self.video_size = (w, h);
         let (src, dst) = rectangles(w, h, self.target_width, self.target_height, scaling);
@@ -873,6 +895,28 @@ impl DesktopVideo {
             bottom: h as i32,
         };
         self.source.transfer(&native_tex, &src_full, &dst_native)?;
+        self.present_srv(
+            timestamp,
+            scaling,
+            blocking,
+            brightness,
+            &native_srv,
+            dst,
+            src,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present_srv(
+        &mut self,
+        timestamp: i64,
+        scaling: Scaling,
+        blocking: bool,
+        brightness: f32,
+        native_srv: &ID3D11ShaderResourceView,
+        dst: RECT,
+        src: MFVideoNormalizedRect,
+    ) -> Result<()> {
         // SAFETY: The back buffer drops before resize or teardown.
         unsafe {
             let texture: ID3D11Texture2D = self.swapchain.GetBuffer(0)?;
@@ -886,8 +930,14 @@ impl DesktopVideo {
                     .context
                     .ClearRenderTargetView(&view, &[0.0, 0.0, 0.0, 1.0]);
             }
-            self.blitter
-                .draw_quad(&self.source.context, &view, &native_srv, dst, src);
+            self.blitter.draw_quad(
+                &self.source.context,
+                &view,
+                native_srv,
+                dst,
+                src,
+                brightness,
+            );
             let flags = if blocking {
                 DXGI_PRESENT(0)
             } else {
@@ -914,6 +964,7 @@ impl DesktopVideo {
         self.occluded_logged = false;
         self.last_timestamp = Some(timestamp);
         self.scaling = Some(scaling);
+        self.last_brightness = brightness;
         Ok(())
     }
 
@@ -950,14 +1001,30 @@ impl DesktopVideo {
             self.occluded_paused = false;
             self.last_timestamp = None;
         }
+        let brightness = sanitize_brightness(config.brightness);
+        let appearance_changed = (brightness - self.last_brightness).abs() > 0.001
+            || self.scaling != Some(config.scaling);
         let Some(timestamp) = self.source.tick()? else {
+            if appearance_changed
+                && let Some(ts) = self.last_timestamp
+                && let Some(srv) = self.blitter.native_srv.clone()
+            {
+                let (src, dst) = rectangles(
+                    self.video_size.0,
+                    self.video_size.1,
+                    self.target_width,
+                    self.target_height,
+                    config.scaling,
+                );
+                return self.present_srv(ts, config.scaling, false, brightness, &srv, dst, src);
+            }
             return Ok(());
         };
-        if self.last_timestamp == Some(timestamp) && self.scaling == Some(config.scaling) {
+        if self.last_timestamp == Some(timestamp) && !appearance_changed {
             return Ok(());
         }
         let blocking = self.last_timestamp.is_none();
-        self.present_frame(timestamp, config.scaling, blocking)
+        self.present_frame(timestamp, config.scaling, blocking, brightness)
     }
 }
 

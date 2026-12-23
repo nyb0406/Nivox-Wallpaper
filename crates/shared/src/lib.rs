@@ -33,6 +33,46 @@ pub const RESUME_MESSAGE: &str = "Wallpaper playing";
 pub const MIN_ROTATION_SECS: u64 = 10;
 pub const MAX_ROTATION_SECS: u64 = 7 * 24 * 3600;
 pub const DEFAULT_ROTATION_SECS: u64 = 1800;
+pub const MIN_BRIGHTNESS: f32 = 0.10;
+pub const MAX_BRIGHTNESS: f32 = 2.00;
+pub const DEFAULT_BRIGHTNESS: f32 = 1.00;
+
+pub fn sanitize_brightness(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS)
+    } else {
+        DEFAULT_BRIGHTNESS
+    }
+}
+
+fn default_brightness() -> f32 {
+    DEFAULT_BRIGHTNESS
+}
+
+fn deserialize_proxy_paths<'de, D>(deserializer: D) -> std::result::Result<Vec<PathBuf>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum ProxyPathCompat {
+        Null,
+        One(PathBuf),
+        Many(Vec<PathBuf>),
+    }
+    match Option::<ProxyPathCompat>::deserialize(deserializer)? {
+        None | Some(ProxyPathCompat::Null) => Ok(Vec::new()),
+        Some(ProxyPathCompat::One(p)) => Ok(if p.as_os_str().is_empty() {
+            Vec::new()
+        } else {
+            vec![p]
+        }),
+        Some(ProxyPathCompat::Many(v)) => Ok(v
+            .into_iter()
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect()),
+    }
+}
 const MAX_MESSAGE: u64 = 2 * 1024 * 1024;
 const REMOVED_STARTER_WALLPAPERS: [&str; 11] = [
     "cyber_grid",
@@ -583,8 +623,14 @@ pub struct Wallpaper {
     pub height: u32,
     pub fps: Option<f32>,
     pub thumbnail: Option<PathBuf>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_proxy_paths",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub proxy_path: Vec<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub proxy_path: Option<PathBuf>,
+    pub content_hash: Option<String>,
 }
 
 impl Wallpaper {
@@ -642,6 +688,8 @@ pub struct Config {
     pub paused: bool,
     pub muted: bool,
     pub volume: u8,
+    #[serde(default = "default_brightness")]
+    pub brightness: f32,
     pub fps: Fps,
     pub scaling: Scaling,
     pub audio_reactive: bool,
@@ -697,6 +745,7 @@ impl Default for Config {
             paused: false,
             muted: false,
             volume: 80,
+            brightness: DEFAULT_BRIGHTNESS,
             fps: Fps::Auto,
             scaling: Scaling::Fill,
             audio_reactive: false,
@@ -853,10 +902,17 @@ impl Config {
                     }
                 }
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                loaded_cleanly = false;
+                Self::default()
+            }
             Err(error) => return Err(error).with_context(|| format!("Open {}", path.display())),
         };
+        let before_sanitize_len = config.library.len();
         let sanitized = config.sanitize();
+        if config.library.len() != before_sanitize_len {
+            loaded_cleanly = false;
+        }
         let changed =
             config.remove_starter_wallpapers() || sanitized || needs_startup_migration_save;
         if changed && persist_on_change {
@@ -872,6 +928,12 @@ impl Config {
         let clamped_volume = self.volume.min(100);
         if clamped_volume != self.volume {
             self.volume = clamped_volume;
+            changed = true;
+        }
+        let clean_brightness = sanitize_brightness(self.brightness);
+        if (clean_brightness - self.brightness).abs() > f32::EPSILON || !self.brightness.is_finite()
+        {
+            self.brightness = clean_brightness;
             changed = true;
         }
         let clean_gain = if self.audio_gain.is_finite() {
@@ -934,10 +996,16 @@ impl Config {
                 item.thumbnail = None;
                 changed = true;
             }
-            if let Some(proxy) = item.proxy_path.as_deref()
-                && !is_safe_syntactic_local_path(proxy)
+            let before_proxies = item.proxy_path.len();
+            item.proxy_path
+                .retain(|proxy| is_safe_syntactic_local_path(proxy));
+            if item.proxy_path.len() != before_proxies {
+                changed = true;
+            }
+            if let Some(hash) = item.content_hash.as_deref()
+                && (hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()))
             {
-                item.proxy_path = None;
+                item.content_hash = None;
                 changed = true;
             }
             true
@@ -1580,6 +1648,7 @@ pub enum Command {
     RotateNow,
     SetRotation(RotationSettings),
     SetVolume(u8),
+    SetBrightness(f32),
     SetMuted(bool),
     SetFps(Fps),
     SetScaling(Scaling),
@@ -1725,7 +1794,8 @@ mod tests {
                     height: 1080,
                     fps: None,
                     thumbnail: None,
-                    proxy_path: None,
+                    proxy_path: Vec::new(),
+                    content_hash: None,
                 },
                 Wallpaper {
                     id: "good-1".into(),
@@ -1737,7 +1807,8 @@ mod tests {
                     height: 1080,
                     fps: Some(f32::NAN),
                     thumbnail: Some(PathBuf::from(r"C:\Windows\System32\evil.png")),
-                    proxy_path: None,
+                    proxy_path: Vec::new(),
+                    content_hash: None,
                 },
             ],
             ..Default::default()
@@ -1836,7 +1907,8 @@ mod tests {
             height: 1080,
             fps: Some(60.0),
             thumbnail: None,
-            proxy_path: None,
+            proxy_path: Vec::new(),
+            content_hash: None,
         });
         snap.telemetry.status = "Wallpaper playing".into();
         let report = build_support_report("0.1.3", Some(&snap));
@@ -1928,7 +2000,8 @@ mod tests {
             height: 1080,
             fps: None,
             thumbnail: None,
-            proxy_path: None,
+            proxy_path: Vec::new(),
+            content_hash: None,
         };
 
         // Fewer than 2 items -> None (no-op)
@@ -2099,5 +2172,68 @@ mod tests {
         .unwrap();
         let explicit_on = Config::load_from_path(&cfg_file, || false, false).unwrap();
         assert!(explicit_on.start_with_windows);
+    }
+
+    #[test]
+    fn brightness_defaults_to_one_and_clamps_invalid_values() {
+        let missing_cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!((missing_cfg.brightness - 1.0).abs() < f32::EPSILON);
+
+        let mut cfg = Config {
+            brightness: f32::NAN,
+            ..Default::default()
+        };
+        assert!(cfg.sanitize());
+        assert!((cfg.brightness - 1.0).abs() < f32::EPSILON);
+
+        cfg.brightness = -0.25;
+        assert!(cfg.sanitize());
+        assert!((cfg.brightness - MIN_BRIGHTNESS).abs() < f32::EPSILON);
+
+        cfg.brightness = 9.0;
+        assert!(cfg.sanitize());
+        assert!((cfg.brightness - MAX_BRIGHTNESS).abs() < f32::EPSILON);
+
+        cfg.brightness = 1.45;
+        assert!(!cfg.sanitize());
+        assert!((cfg.brightness - 1.45).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn proxy_path_compat_deserializes_missing_single_and_vec_plus_clean_flag() {
+        let legacy: Wallpaper = serde_json::from_str(
+            r#"{"id":"w1","title":"A","kind":"Mp4","path":"C:\\a.mp4","favorite":false,"width":1920,"height":1080}"#,
+        )
+        .unwrap();
+        assert!(legacy.proxy_path.is_empty());
+
+        let v019: Wallpaper = serde_json::from_str(
+            r#"{"id":"w1","title":"A","kind":"Mp4","path":"C:\\a.mp4","favorite":false,"width":1920,"height":1080,"proxy_path":"C:\\cache\\p1.mp4"}"#,
+        )
+        .unwrap();
+        assert_eq!(v019.proxy_path, vec![PathBuf::from(r"C:\cache\p1.mp4")]);
+
+        let v0110: Wallpaper = serde_json::from_str(
+            r#"{"id":"w1","title":"A","kind":"Mp4","path":"C:\\a.mp4","favorite":false,"width":1920,"height":1080,"proxy_path":["C:\\cache\\p1.mp4","C:\\cache\\p2.mp4"]}"#,
+        )
+        .unwrap();
+        assert_eq!(v0110.proxy_path.len(), 2);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("missing.json");
+        let (_, clean_missing) =
+            Config::load_from_path_with_status(&missing, || true, false).unwrap();
+        assert!(!clean_missing);
+
+        let dropped = tmp.path().join("dropped.json");
+        fs::write(
+            &dropped,
+            r#"{"library":[{"id":"../bad","title":"bad","kind":"Wgsl","path":"C:\\a.wgsl","favorite":false,"width":1920,"height":1080}]}"#,
+        )
+        .unwrap();
+        let (cfg, clean_dropped) =
+            Config::load_from_path_with_status(&dropped, || true, false).unwrap();
+        assert!(cfg.library.is_empty());
+        assert!(!clean_dropped);
     }
 }

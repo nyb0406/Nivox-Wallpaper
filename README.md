@@ -46,7 +46,7 @@ Built in pure Rust (`eframe`/`egui`, `wgpu` DX12, Windows Media Foundation, and 
 Download your preferred package from [GitHub Releases](https://github.com/nyb0406/Nivox-Wallpaper/releases/latest) (and verify against **`SHA256SUMS.txt`** via `Get-FileHash Nivox-Wallpaper-Setup.exe -Algorithm SHA256`):
 
 - **`Nivox-Wallpaper-Setup.exe` (Recommended Installer):** Per-user Windows installer — no extraction or admin rights required. Installs cleanly to `%LOCALAPPDATA%\Programs\Nivox Wallpaper` with a Start Menu shortcut, optional Desktop shortcut, and clean uninstall (preserves your `wallpapers/` folder and settings).
-- **`Nivox-Wallpaper-v0.1.9-win64.zip` (Portable):** Extract to any folder and double-click `nivox-studio.exe` — no installation needed (`nivox-daemon.exe` starts automatically alongside it).
+- **`Nivox-Wallpaper-v0.1.10-win64.zip` (Portable):** Extract to any folder and double-click `nivox-studio.exe` — no installation needed (`nivox-daemon.exe` starts automatically alongside it).
 
 > **Upgrading from `v0.1.5`:** Please download and install `v0.1.6` or newer manually once; starting with `v0.1.6`, in-app update checks work (auto-update stays off unless you enable it).
 

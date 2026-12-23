@@ -109,7 +109,7 @@ pub(crate) fn build(job: &Job) -> Result<bool> {
     let temporary = directory.join(format!("{stem}.partial-{}-{nonce}.mp4", std::process::id()));
 
     let result = (|| -> Result<bool> {
-        let mf_result = encode(job, &temporary)
+        let mf_result = encode(job, &temporary, &job.cancelled)
             .and_then(|()| verify_temporary_proxy(&temporary, (job.width, job.height)));
         if let Err(mf_err) = mf_result {
             let _ = fs::remove_file(&temporary);
@@ -268,7 +268,7 @@ unsafe fn has_audio_stream(source: &IMFMediaSource) -> bool {
     false
 }
 
-fn encode(job: &Job, output: &Path) -> Result<()> {
+fn encode(job: &Job, output: &Path, cancelled: &AtomicBool) -> Result<()> {
     let source_url = video::file_url(&job.source)?;
     let output_wide: Vec<u16> = output.as_os_str().encode_wide().chain([0]).collect();
 
@@ -346,7 +346,7 @@ fn encode(job: &Job, output: &Path) -> Result<()> {
         let start_position: PROPVARIANT = std::mem::zeroed();
         session.Start(&GUID::zeroed(), &start_position)?;
 
-        let transcode_result = wait_for_encoding(&session);
+        let transcode_result = wait_for_encoding(&session, cancelled);
         let _ = session.Close();
         let _ = session.Shutdown();
         let _ = source.Shutdown();
@@ -354,10 +354,15 @@ fn encode(job: &Job, output: &Path) -> Result<()> {
     }
 }
 
-fn wait_for_encoding(session: &IMFMediaSession) -> Result<()> {
+fn wait_for_encoding(session: &IMFMediaSession, cancelled: &AtomicBool) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(60 * 60);
     let mut ended = false;
     loop {
+        if cancelled.load(Ordering::Acquire) {
+            // SAFETY: Close the active session immediately when wallpaper removal cancels the job.
+            let _ = unsafe { session.Close() };
+            bail!("Proxy encoding cancelled");
+        }
         if Instant::now() >= deadline {
             bail!("Timed out while Media Foundation was building the playback proxy.");
         }

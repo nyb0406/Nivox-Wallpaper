@@ -9,9 +9,10 @@ use eframe::egui::{
     Slider, Stroke, StrokeKind, TextEdit, Ui, Vec2, pos2, vec2,
 };
 use nivox_shared::{
-    Command, CursorEffectKind, Fps, LivelyControlKind, MAX_ROTATION_SECS, MIN_ROTATION_SECS,
-    OverlayScope, Scaling, ShaderScale, Wallpaper, config_dir, format_hex_rgb, parse_hex_rgb,
-    read_lively_property_schema, system_executable, validate_local_file,
+    Command, CursorEffectKind, DEFAULT_BRIGHTNESS, Fps, LivelyControlKind, MAX_BRIGHTNESS,
+    MAX_ROTATION_SECS, MIN_BRIGHTNESS, MIN_ROTATION_SECS, OverlayScope, Scaling, ShaderScale,
+    Wallpaper, config_dir, format_hex_rgb, parse_hex_rgb, read_lively_property_schema,
+    sanitize_brightness, system_executable, validate_local_file,
 };
 
 use crate::{
@@ -410,7 +411,7 @@ impl Studio {
                 let item = self.snapshot.config.wallpaper(&self.selected).cloned();
                 let show_shader_scale = item.as_ref().is_some_and(|w| w.kind.shader());
                 let show_customise = item.as_ref().is_some_and(|w| w.kind.web());
-                let playback_height = if show_shader_scale { 232.0 } else { 196.0 };
+                let playback_height = if show_shader_scale { 268.0 } else { 232.0 };
                 let preview_space = if item.is_some() { 64.0 } else { 0.0 };
                 let customise_space = if show_customise { 44.0 } else { 0.0 };
                 let content_height = if item.is_some() {
@@ -548,8 +549,79 @@ impl Studio {
         );
         let control_x = x + 83.0;
         let control_width = r.right() - control_x - 9.0;
+        text(
+            ui.painter(),
+            pos2(x, y + 90.0),
+            Align2::LEFT_CENTER,
+            "Brightness",
+            12.8,
+            TEXT,
+        );
+        let reset_r = rect(r.right() - 32.0, y + 79.0, 22.0, 22.0);
+        let pct_right = reset_r.left() - 6.0;
+        let bright_width = (pct_right - 40.0 - control_x).max(52.0);
+        let mut bright_ui = child(
+            ui,
+            rect(control_x, y + 78.0, bright_width, 24.0),
+            "brightness",
+        );
+        bright_ui.spacing_mut().slider_width = bright_width;
+        let bright_resp = bright_ui
+            .add(
+                Slider::new(&mut self.brightness, MIN_BRIGHTNESS..=MAX_BRIGHTNESS)
+                    .step_by(0.01)
+                    .show_value(false),
+            )
+            .on_hover_text("Wallpaper brightness (10% - 200%)");
+        let clean_brightness = sanitize_brightness(self.brightness);
+        let now = Instant::now();
+        let commit_now = slider_commit(ui, &bright_resp);
+        let throttled_drag = bright_resp.changed()
+            && self.last_brightness_send.is_none_or(|(at, prev)| {
+                now.duration_since(at) >= Duration::from_millis(50)
+                    && (prev - clean_brightness).abs() > 0.005
+            });
+        if (commit_now && (clean_brightness - config.brightness).abs() > 0.001) || throttled_drag {
+            self.last_brightness_send = Some((now, clean_brightness));
+            self.command(Command::SetBrightness(clean_brightness));
+        }
+        let pct = (clean_brightness * 100.0).round() as u32;
+        text(
+            ui.painter(),
+            pos2(pct_right, y + 90.0),
+            Align2::RIGHT_CENTER,
+            &format!("{pct}%"),
+            11.0,
+            MUTED,
+        );
+        let reset_resp = ui
+            .interact(
+                reset_r,
+                ui.scope_id().with("brightness-reset"),
+                Sense::click(),
+            )
+            .on_hover_text("Reset brightness to 100%");
+        let reset_active = (clean_brightness - DEFAULT_BRIGHTNESS).abs() > 0.01;
+        if reset_resp.hovered() {
+            ui.painter().rect_filled(
+                reset_r,
+                CornerRadius::same(6),
+                Color32::from_white_alpha(16),
+            );
+        }
+        draw_reset_icon(
+            ui.painter(),
+            reset_r.center(),
+            if reset_active { TEXT } else { MUTED },
+        );
+        if reset_resp.clicked() && (config.brightness - DEFAULT_BRIGHTNESS).abs() > 0.001 {
+            self.brightness = DEFAULT_BRIGHTNESS;
+            self.last_brightness_send = Some((now, DEFAULT_BRIGHTNESS));
+            self.command(Command::SetBrightness(DEFAULT_BRIGHTNESS));
+        }
+
         let row = |at: f32| rect(control_x, y + at, control_width, 27.0);
-        for (label, offset) in [("FPS Limiter", 80.0), ("Scaling", 117.0)] {
+        for (label, offset) in [("FPS Limiter", 116.0), ("Scaling", 153.0)] {
             text(
                 ui.painter(),
                 pos2(x, y + offset + 13.5),
@@ -559,13 +631,13 @@ impl Studio {
                 TEXT,
             );
         }
-        let fps_row = row(80.0);
+        let fps_row = row(116.0);
         for (i, fps) in Fps::ALL.into_iter().enumerate() {
             if segment(ui, fps_row, i, 3, fps.label(), config.fps == fps) {
                 self.command(Command::SetFps(fps));
             }
         }
-        let scaling_row = row(117.0);
+        let scaling_row = row(153.0);
         for (i, scaling) in Scaling::ALL.into_iter().enumerate() {
             let disabled_for_web = is_web && scaling != Scaling::Span;
             if disabled_for_web {
@@ -602,16 +674,16 @@ impl Studio {
                 self.command(Command::SetScaling(scaling));
             }
         }
-        icon(ui, rect(x + 1.0, y + 157.0, 17.0, 17.0), "displays");
+        icon(ui, rect(x + 1.0, y + 193.0, 17.0, 17.0), "displays");
         text(
             ui.painter(),
-            pos2(x + 25.0, y + 166.0),
+            pos2(x + 25.0, y + 202.0),
             Align2::LEFT_CENTER,
             "Displays",
             12.8,
             TEXT,
         );
-        let mut select = child(ui, row(153.0), "display-target");
+        let mut select = child(ui, row(189.0), "display-target");
         let total = self.snapshot.displays.len();
         let all = format!("All Monitors ({total})");
         let display_label = self
@@ -632,13 +704,13 @@ impl Studio {
         if show_shader_scale {
             text(
                 ui.painter(),
-                pos2(x, y + 203.5),
+                pos2(x, y + 239.5),
                 Align2::LEFT_CENTER,
                 "Shader Scale",
                 12.8,
                 TEXT,
             );
-            let scale_row = row(190.0);
+            let scale_row = row(226.0);
             for (i, scale) in ShaderScale::ALL.into_iter().enumerate() {
                 if segment(
                     ui,

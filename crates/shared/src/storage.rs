@@ -43,6 +43,7 @@ pub enum DeleteOutcome {
     SkippedExternal,
     AlreadyMissing,
     SkippedSharedReference,
+    SkippedUnmanaged,
 }
 
 /// Managed root for auto-copied user & default wallpapers (`%LOCALAPPDATA%\Nivox\wallpapers`).
@@ -382,7 +383,16 @@ fn has_reparse_ancestor_inside_root(root: &Path, target: &Path) -> bool {
     false
 }
 
-fn verify_tree_no_reparse_points(dir: &Path, depth: usize, dir_count: &mut usize) -> Result<()> {
+enum TreeSafety {
+    Clean,
+    LimitExceeded,
+}
+
+fn verify_tree_no_reparse_points(
+    dir: &Path,
+    depth: usize,
+    dir_count: &mut usize,
+) -> Result<TreeSafety> {
     if is_reparse_point(dir) {
         bail!(
             "Refusing to traverse symlink or junction: {}",
@@ -400,16 +410,21 @@ fn verify_tree_no_reparse_points(dir: &Path, depth: usize, dir_count: &mut usize
         }
         if p.is_dir() {
             if depth >= MAX_MANAGED_DEPTH {
-                bail!("Managed directory exceeds maximum traversal depth ({MAX_MANAGED_DEPTH})");
+                return Ok(TreeSafety::LimitExceeded);
             }
             *dir_count += 1;
             if *dir_count > MAX_MANAGED_DIRS {
-                bail!("Managed directory exceeds {MAX_MANAGED_DIRS} subdirectories limit");
+                return Ok(TreeSafety::LimitExceeded);
             }
-            verify_tree_no_reparse_points(&p, depth + 1, dir_count)?;
+            if matches!(
+                verify_tree_no_reparse_points(&p, depth + 1, dir_count)?,
+                TreeSafety::LimitExceeded
+            ) {
+                return Ok(TreeSafety::LimitExceeded);
+            }
         }
     }
-    Ok(())
+    Ok(TreeSafety::Clean)
 }
 
 fn is_managed_item_dir_name(comp: Component<'_>) -> bool {
@@ -564,10 +579,7 @@ pub fn delete_managed_wallpaper_path(
             .nth(root_canon.components().count())
             .context("Missing relative component inside managed root")?;
         if !is_managed_item_dir_name(first_child_comp) {
-            bail!(
-                "Refusing to delete unmanaged entry inside wallpapers folder: {}",
-                target_canon.display()
-            );
+            return Ok(DeleteOutcome::SkippedUnmanaged);
         }
         let owned_target = if rel_count >= 2 {
             root_canon.join(first_child_comp)
@@ -586,7 +598,12 @@ pub fn delete_managed_wallpaper_path(
         }
         if owned_target.is_dir() {
             let mut dir_count = 0usize;
-            verify_tree_no_reparse_points(&owned_target, 0, &mut dir_count)?;
+            if matches!(
+                verify_tree_no_reparse_points(&owned_target, 0, &mut dir_count)?,
+                TreeSafety::LimitExceeded
+            ) {
+                return Ok(DeleteOutcome::SkippedUnmanaged);
+            }
         }
 
         if is_path_referenced(&owned_target, &target_canon, remaining_library) {
@@ -616,10 +633,7 @@ pub fn delete_managed_wallpaper_path(
             .nth(root_canon.components().count())
     {
         if !is_managed_item_dir_name(first_comp) {
-            bail!(
-                "Refusing to delete unmanaged entry inside wallpapers folder: {}",
-                resolved_missing.display()
-            );
+            return Ok(DeleteOutcome::SkippedUnmanaged);
         }
         let owned_dir = root_canon.join(first_comp);
         if owned_dir.is_dir() && !paths_eq_case_insensitive(&owned_dir, &root_canon) {
@@ -636,7 +650,12 @@ pub fn delete_managed_wallpaper_path(
                 bail!("Managed folder escaped root boundary");
             }
             let mut dir_count = 0usize;
-            verify_tree_no_reparse_points(&dir_canon, 0, &mut dir_count)?;
+            if matches!(
+                verify_tree_no_reparse_points(&dir_canon, 0, &mut dir_count)?,
+                TreeSafety::LimitExceeded
+            ) {
+                return Ok(DeleteOutcome::SkippedUnmanaged);
+            }
             if is_path_referenced(&dir_canon, &resolved_missing, remaining_library) {
                 return Ok(DeleteOutcome::SkippedSharedReference);
             }
@@ -703,13 +722,14 @@ fn referenced_proxy_paths_in_roots(library: &[Wallpaper], roots: &[PathBuf]) -> 
     const PROXY_BOUNDS: [[u32; 2]; 2] = [[1920, 1080], [1280, 720]];
     let mut refs: Vec<PathBuf> = Vec::new();
     for item in library.iter().filter(|w| w.kind.video()) {
-        if let Some(recorded) = item.proxy_path.as_deref()
-            && let Some(canon) = resolve_safe_cache_file(recorded, roots)
-            && !refs
-                .iter()
-                .any(|p| paths_eq_case_insensitive(p.as_path(), &canon))
-        {
-            refs.push(canon);
+        for recorded in &item.proxy_path {
+            if let Some(canon) = resolve_safe_cache_file(recorded, roots)
+                && !refs
+                    .iter()
+                    .any(|p| paths_eq_case_insensitive(p.as_path(), &canon))
+            {
+                refs.push(canon);
+            }
         }
         if let Some(src) = item.path.as_deref() {
             for cache_canon in roots {
@@ -769,15 +789,19 @@ pub fn collect_unreferenced_proxy_paths(
             }
     };
 
-    if let Some(recorded) = removed.proxy_path.as_deref()
-        && let Some(canon) = resolve_safe_cache_file(recorded, &roots)
-    {
-        let still_ref = referenced
-            .iter()
-            .any(|r| paths_eq_case_insensitive(r.as_path(), &canon))
-            || remaining_library.iter().any(same_video_source_dims);
-        if !still_ref {
-            candidates.push(canon);
+    for recorded in &removed.proxy_path {
+        if let Some(canon) = resolve_safe_cache_file(recorded, &roots) {
+            let still_ref = referenced
+                .iter()
+                .any(|r| paths_eq_case_insensitive(r.as_path(), &canon))
+                || remaining_library.iter().any(same_video_source_dims);
+            if !still_ref
+                && !candidates
+                    .iter()
+                    .any(|p| paths_eq_case_insensitive(p.as_path(), &canon))
+            {
+                candidates.push(canon);
+            }
         }
     }
 
@@ -811,7 +835,81 @@ pub fn collect_unreferenced_proxy_paths(
     candidates
 }
 
+/// Match strictly `^[0-9a-f]{16}-\d+x\d+\.mp4$` generated by `playback_cache::proxy_path_in`.
+pub fn is_proxy_cache_filename(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".mp4") else {
+        return false;
+    };
+    let Some((hex_part, dims_part)) = stem.split_once('-') else {
+        return false;
+    };
+    if hex_part.len() != 16
+        || !hex_part
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return false;
+    }
+    let Some((w, h)) = dims_part.split_once('x') else {
+        return false;
+    };
+    !w.is_empty()
+        && !h.is_empty()
+        && w.bytes().all(|b| b.is_ascii_digit())
+        && h.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn parse_partial_proxy_pid(name: &str) -> Option<u32> {
+    let stem = name.strip_suffix(".mp4")?;
+    let (_, rest) = stem.split_once(".partial-")?;
+    let (pid_str, nonce_str) = rest.split_once('-')?;
+    if nonce_str.is_empty() || !nonce_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    pid_str.parse::<u32>().ok().filter(|pid| *pid > 0)
+}
+
+fn is_process_alive(pid: u32) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    const STILL_ACTIVE: u32 = 259;
+
+    // SAFETY: Read-only Win32 process handle and exit-code query.
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let ok = GetExitCodeProcess(handle, &raw mut code).is_ok();
+        let _ = CloseHandle(handle);
+        ok && code == STILL_ACTIVE
+    }
+}
+
+fn is_stale_partial_proxy(name: &str, meta: &fs::Metadata) -> bool {
+    let Some(pid) = parse_partial_proxy_pid(name) else {
+        return false;
+    };
+    let old_enough = meta
+        .modified()
+        .ok()
+        .and_then(|ts| ts.elapsed().ok())
+        .is_some_and(|age| age >= Duration::from_secs(3600));
+    old_enough && !is_process_alive(pid)
+}
+
 pub fn sweep_orphaned_proxies(library: &[Wallpaper]) -> Result<usize> {
+    if library.iter().any(|w| w.kind.video())
+        && library
+            .iter()
+            .filter(|w| w.kind.video())
+            .all(|w| w.proxy_path.is_empty())
+    {
+        // Pre-v0.1.9 / unrecorded proxy list: skip destructive sweep so custom-fit proxies survive.
+        return Ok(0);
+    }
     let roots = canonical_cache_roots();
     if roots.is_empty() {
         return Ok(0);
@@ -836,12 +934,9 @@ pub fn sweep_orphaned_proxies(library: &[Wallpaper]) -> Result<usize> {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if name.contains(".partial-")
-                || !path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("mp4"))
-            {
+            let is_completed_proxy = is_proxy_cache_filename(name);
+            let is_stale_partial = !is_completed_proxy && is_stale_partial_proxy(name, &meta);
+            if !is_completed_proxy && !is_stale_partial {
                 continue;
             }
             let Ok(canon) = fs::canonicalize(&path).map(|p| regular_path(&p)) else {
@@ -850,9 +945,10 @@ pub fn sweep_orphaned_proxies(library: &[Wallpaper]) -> Result<usize> {
             if !path_within_roots(&canon, &roots) {
                 continue;
             }
-            if referenced
-                .iter()
-                .any(|r| paths_eq_case_insensitive(r.as_path(), &canon))
+            if is_completed_proxy
+                && referenced
+                    .iter()
+                    .any(|r| paths_eq_case_insensitive(r.as_path(), &canon))
             {
                 continue;
             }
@@ -862,6 +958,83 @@ pub fn sweep_orphaned_proxies(library: &[Wallpaper]) -> Result<usize> {
         }
     }
     Ok(removed_count)
+}
+
+/// Deterministically hash a wallpaper's managed payload (full directory tree for web/shader folders,
+/// or single file + companion `.spv` for shaders/videos) so duplicate detection never collapses
+/// distinct projects that happen to share an `index.html` filename.
+pub fn hash_wallpaper_content(item: &Wallpaper) -> Result<String> {
+    let entry_path = item
+        .path
+        .as_deref()
+        .context("Wallpaper has no file path to hash")?;
+    if item.kind.web() || item.kind == Kind::Hlsl {
+        let folder = entry_path
+            .parent()
+            .context("Wallpaper entry has no parent folder")?;
+        return hash_directory_deterministic(folder);
+    }
+    crate::updater::sha256_file_cng(entry_path)
+}
+
+pub fn hash_directory_deterministic(dir: &Path) -> Result<String> {
+    fn collect_files(
+        root: &Path,
+        cur: &Path,
+        depth: usize,
+        dir_count: &mut usize,
+        files: &mut Vec<(String, u64, PathBuf)>,
+    ) -> Result<()> {
+        if is_reparse_point(cur) {
+            bail!("Symlinks and junctions are not permitted while hashing folders");
+        }
+        for entry in fs::read_dir(cur)? {
+            let entry = entry?;
+            let path = entry.path();
+            if is_reparse_point(&path) {
+                bail!("Symlinks and junctions are not permitted while hashing folders");
+            }
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.is_dir() {
+                if depth >= MAX_MANAGED_DEPTH {
+                    bail!("Folder exceeds maximum hashing depth");
+                }
+                *dir_count += 1;
+                if *dir_count > MAX_MANAGED_DIRS {
+                    bail!("Folder exceeds maximum hashing directory count");
+                }
+                collect_files(root, &path, depth + 1, dir_count, files)?;
+            } else if meta.is_file() {
+                if files.len() >= MAX_MANAGED_FILES {
+                    bail!("Folder exceeds maximum hashing file count");
+                }
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(&path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                files.push((rel, meta.len(), path));
+            }
+        }
+        Ok(())
+    }
+
+    let mut dir_count = 0usize;
+    let mut files = Vec::new();
+    collect_files(dir, dir, 0, &mut dir_count, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut manifest = String::new();
+    for (rel, len, path) in files {
+        let file_hash = crate::updater::sha256_file_cng(&path)?;
+        manifest.push_str(&rel);
+        manifest.push('|');
+        manifest.push_str(&len.to_string());
+        manifest.push('|');
+        manifest.push_str(&file_hash);
+        manifest.push('\n');
+    }
+    crate::diagnostics::sha256_bytes_cng(manifest.as_bytes())
 }
 
 pub fn delete_proxy_files(paths: &[PathBuf]) -> Result<()> {
@@ -1036,7 +1209,8 @@ mod tests {
             height: 2160,
             fps: Some(60.0),
             thumbnail: None,
-            proxy_path: None,
+            proxy_path: Vec::new(),
+            content_hash: None,
         };
         let (proxy_path, _, _) =
             crate::playback_cache::proxy_path(&copy.entry_path, [3840, 2160], [1920, 1080])
@@ -1103,7 +1277,8 @@ mod tests {
             height: 2160,
             fps: Some(30.0),
             thumbnail: None,
-            proxy_path: None,
+            proxy_path: Vec::new(),
+            content_hash: None,
         }];
         let removed_item = Wallpaper {
             id: copy.id.clone(),
@@ -1115,7 +1290,8 @@ mod tests {
             height: 2160,
             fps: Some(30.0),
             thumbnail: None,
-            proxy_path: None,
+            proxy_path: Vec::new(),
+            content_hash: None,
         };
         let (proxy_path, _, _) =
             crate::playback_cache::proxy_path(&copy.entry_path, [3840, 2160], [1920, 1080])
@@ -1201,7 +1377,8 @@ mod tests {
             height: 2160,
             fps: Some(30.0),
             thumbnail: None,
-            proxy_path: None,
+            proxy_path: Vec::new(),
+            content_hash: None,
         }];
         let removed_item = Wallpaper {
             id: copy.id.clone(),
@@ -1213,7 +1390,8 @@ mod tests {
             height: 2160,
             fps: Some(30.0),
             thumbnail: None,
-            proxy_path: None,
+            proxy_path: Vec::new(),
+            content_hash: None,
         };
         let (proxy_path, _, _) =
             crate::playback_cache::proxy_path(&copy.entry_path, [3840, 2160], [1920, 1080])
@@ -1253,7 +1431,8 @@ mod tests {
                 height: 2160,
                 fps: Some(60.0),
                 thumbnail: None,
-                proxy_path: Some(proxy_path.clone()),
+                proxy_path: vec![proxy_path.clone()],
+                content_hash: None,
             };
             let collected = collect_unreferenced_proxy_paths(&item, &[]);
             assert_eq!(collected.len(), 1);
@@ -1262,7 +1441,8 @@ mod tests {
             let _ = delete_managed_wallpaper_path(&copy.entry_path, &[]).unwrap();
         }
 
-        // Verify startup sweep deletes unreferenced .mp4 while preserving referenced, .partial-*, and non-.mp4.
+        // Verify startup sweep deletes valid orphan pattern `^[0-9a-f]{16}-\d+x\d+\.mp4$`
+        // while preserving referenced proxies, active partials, non-pattern .mp4s, and non-.mp4s.
         let src = tmp.path().join("active.mp4");
         fs::write(&src, b"active-video").unwrap();
         let copy = copy_to_managed(&src).unwrap();
@@ -1271,12 +1451,31 @@ mod tests {
         let cache_dir = active_proxy.parent().unwrap();
         fs::create_dir_all(cache_dir).unwrap();
         fs::write(&active_proxy, b"active").unwrap();
-        let orphan = cache_dir.join("orphan-deadbeef-1366x768.mp4");
-        let partial = cache_dir.join("orphan.partial-123-456.mp4");
+        let orphan = cache_dir.join("0123456789abcdef-1366x768.mp4");
+        let user_mp4 = cache_dir.join("user-placed-video.mp4");
+        let partial = cache_dir.join("0123456789abcdef.partial-123-456.mp4");
         let sidecar = cache_dir.join("notes.txt");
         fs::write(&orphan, b"orphan").unwrap();
+        fs::write(&user_mp4, b"keep-user-mp4").unwrap();
         fs::write(&partial, b"partial").unwrap();
         fs::write(&sidecar, b"keep").unwrap();
+
+        // Pre-v0.1.9 unrecorded video configs (empty proxy_path) skip destructive sweep completely.
+        let legacy_library = vec![Wallpaper {
+            id: copy.id.clone(),
+            title: "Legacy".into(),
+            kind: Kind::Mp4,
+            path: Some(copy.entry_path.clone()),
+            favorite: false,
+            width: 3840,
+            height: 2160,
+            fps: Some(60.0),
+            thumbnail: None,
+            proxy_path: Vec::new(),
+            content_hash: None,
+        }];
+        assert_eq!(sweep_orphaned_proxies(&legacy_library).unwrap(), 0);
+        assert!(orphan.is_file());
 
         let library = vec![Wallpaper {
             id: copy.id,
@@ -1288,12 +1487,14 @@ mod tests {
             height: 2160,
             fps: Some(60.0),
             thumbnail: None,
-            proxy_path: Some(active_proxy.clone()),
+            proxy_path: vec![active_proxy.clone()],
+            content_hash: None,
         }];
         let swept = sweep_orphaned_proxies(&library).unwrap();
         assert_eq!(swept, 1);
         assert!(!orphan.exists());
         assert!(active_proxy.is_file());
+        assert!(user_mp4.is_file());
         assert!(partial.is_file());
         assert!(sidecar.is_file());
     }
@@ -1348,13 +1549,30 @@ mod tests {
         fs::create_dir_all(&managed).unwrap();
         let _env = EnvGuard::enter(&cfg, &managed);
 
-        // Non-`wall-*` subdirectory inside managed_root must be refused.
+        // Non-`wall-*` subdirectory inside managed_root returns SkippedUnmanaged without blocking.
         let custom_dir = managed.join("custom-folder");
         fs::create_dir_all(&custom_dir).unwrap();
         let custom_file = custom_dir.join("keep.mp4");
         fs::write(&custom_file, b"keep").unwrap();
-        assert!(delete_managed_wallpaper_path(&custom_file, &[]).is_err());
+        assert_eq!(
+            delete_managed_wallpaper_path(&custom_file, &[]).unwrap(),
+            DeleteOutcome::SkippedUnmanaged
+        );
         assert!(custom_file.is_file());
+
+        // Distinct web folders sharing identical index.html produce different deterministic hashes.
+        let web_a = tmp.path().join("web_a");
+        let web_b = tmp.path().join("web_b");
+        fs::create_dir_all(&web_a).unwrap();
+        fs::create_dir_all(&web_b).unwrap();
+        fs::write(web_a.join("index.html"), b"<html>same</html>").unwrap();
+        fs::write(web_b.join("index.html"), b"<html>same</html>").unwrap();
+        fs::write(web_a.join("scene.js"), b"sceneA();").unwrap();
+        fs::write(web_b.join("scene.js"), b"sceneB();").unwrap();
+        assert_ne!(
+            hash_directory_deterministic(&web_a).unwrap(),
+            hash_directory_deterministic(&web_b).unwrap()
+        );
 
         // Non-canonical missing path resolved through existing ancestor cleans up inside root.
         let src = tmp.path().join("deleted_entry.mp4");

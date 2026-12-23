@@ -20,8 +20,8 @@ use windows::{
             Gdi::{
                 AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
                 CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject,
-                GetDC, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, MONITOR_DEFAULTTONEAREST,
-                MONITORINFO, MonitorFromWindow, ReleaseDC, SelectObject,
+                EnumDisplayMonitors, GetDC, GetMonitorInfoW, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+                MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ReleaseDC, SelectObject,
             },
         },
         System::{
@@ -37,6 +37,10 @@ use windows::{
                 GetAsyncKeyState, VK_LBUTTON, VK_LWIN, VK_RBUTTON, VK_RWIN, VK_S, VK_SHIFT,
                 VK_SNAPSHOT,
             },
+            Shell::{
+                ABE_BOTTOM, ABE_LEFT, ABE_RIGHT, ABE_TOP, ABM_GETSTATE, ABM_GETTASKBARPOS,
+                ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
+            },
             WindowsAndMessaging::*,
         },
     },
@@ -45,18 +49,131 @@ use windows::{
 
 const OVERLAY_CLASS: PCWSTR = w!("NivoxCursorOverlay");
 const ENV_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+const BOUNDS_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const HOOK_RETRY_BACKOFF: Duration = Duration::from_secs(30);
 const PRE_HIDE_COOLDOWN: Duration = Duration::from_millis(600);
 const CAPTURE_COOLDOWN: Duration = Duration::from_millis(1500);
 const PID_CACHE_TTL: Duration = Duration::from_secs(5);
+const PID_CACHE_MAX_ENTRIES: usize = 128;
 const LOG_RATE_LIMIT: Duration = Duration::from_secs(10);
+const AUTOHIDE_EDGE_INSET_PX: i32 = 2;
 const EVENT_OBJECT_UNCLOAKED: u32 = 0x8018;
+const WIN_EVENT_TYPES: [u32; 4] = [
+    EVENT_SYSTEM_FOREGROUND,
+    EVENT_OBJECT_CREATE,
+    EVENT_OBJECT_SHOW,
+    EVENT_OBJECT_UNCLOAKED,
+];
 
 static OVERLAY_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static CAPTURE_EVENT_SEEN: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    static PID_NAME_CACHE: RefCell<HashMap<u32, (Option<String>, Instant)>> =
+    static PID_NAME_CACHE: RefCell<HashMap<u32, (String, Instant)>> =
         RefCell::new(HashMap::new());
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskbarEdge {
+    Left,
+    Top,
+    Right,
+    Bottom,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PixelRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+impl PixelRect {
+    fn width(self) -> i32 {
+        (self.right - self.left).max(1)
+    }
+
+    fn height(self) -> i32 {
+        (self.bottom - self.top).max(1)
+    }
+
+    fn contains(self, x: i32, y: i32) -> bool {
+        x >= self.left && x < self.right && y >= self.top && y < self.bottom
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MonitorTaskbar {
+    monitor: PixelRect,
+    auto_hide_edge: Option<TaskbarEdge>,
+}
+
+fn edge_strip(mon: PixelRect, edge: TaskbarEdge) -> PixelRect {
+    match edge {
+        TaskbarEdge::Left => PixelRect {
+            left: mon.left,
+            top: mon.top,
+            right: (mon.left + AUTOHIDE_EDGE_INSET_PX).min(mon.right),
+            bottom: mon.bottom,
+        },
+        TaskbarEdge::Top => PixelRect {
+            left: mon.left,
+            top: mon.top,
+            right: mon.right,
+            bottom: (mon.top + AUTOHIDE_EDGE_INSET_PX).min(mon.bottom),
+        },
+        TaskbarEdge::Right => PixelRect {
+            left: (mon.right - AUTOHIDE_EDGE_INSET_PX).max(mon.left),
+            top: mon.top,
+            right: mon.right,
+            bottom: mon.bottom,
+        },
+        TaskbarEdge::Bottom => PixelRect {
+            left: mon.left,
+            top: (mon.bottom - AUTOHIDE_EDGE_INSET_PX).max(mon.top),
+            right: mon.right,
+            bottom: mon.bottom,
+        },
+    }
+}
+
+fn compute_overlay_bounds(
+    virtual_rect: PixelRect,
+    monitors: &[MonitorTaskbar],
+    scope: OverlayScope,
+) -> (PixelRect, Vec<PixelRect>) {
+    if scope == OverlayScope::DesktopOnly {
+        return (virtual_rect, Vec::new());
+    }
+    let mut out = virtual_rect;
+    let mut strips = Vec::new();
+    for item in monitors {
+        let Some(edge) = item.auto_hide_edge else {
+            continue;
+        };
+        strips.push(edge_strip(item.monitor, edge));
+        match edge {
+            TaskbarEdge::Left if item.monitor.left == virtual_rect.left => {
+                out.left =
+                    (out.left.max(item.monitor.left + AUTOHIDE_EDGE_INSET_PX)).min(out.right - 1);
+            }
+            TaskbarEdge::Top if item.monitor.top == virtual_rect.top => {
+                out.top =
+                    (out.top.max(item.monitor.top + AUTOHIDE_EDGE_INSET_PX)).min(out.bottom - 1);
+            }
+            TaskbarEdge::Right if item.monitor.right == virtual_rect.right => {
+                out.right =
+                    (out.right.min(item.monitor.right - AUTOHIDE_EDGE_INSET_PX)).max(out.left + 1);
+            }
+            TaskbarEdge::Bottom if item.monitor.bottom == virtual_rect.bottom => {
+                out.bottom =
+                    (out.bottom.min(item.monitor.bottom - AUTOHIDE_EDGE_INSET_PX)).max(out.top + 1);
+            }
+            _ => {}
+        }
+    }
+    (out, strips)
 }
 
 fn trim_cooldown_on_release(now: Instant, cooldown_until: Option<Instant>) -> Option<Instant> {
@@ -273,6 +390,9 @@ pub struct CursorOverlay {
     vy: i32,
     vw: i32,
     vh: i32,
+    last_scope: OverlayScope,
+    autohide_strips: Vec<PixelRect>,
+    last_bounds_refresh: Instant,
     canvas: Canvas,
     dib: Option<DibSurface>,
     engine: EffectEngine,
@@ -289,7 +409,8 @@ pub struct CursorOverlay {
     logged_capture_window: bool,
     log_reasons: HashMap<&'static str, Instant>,
     capture_cooldown_until: Option<Instant>,
-    win_event_hooks: Vec<HWINEVENTHOOK>,
+    win_event_hooks: Vec<(u32, HWINEVENTHOOK)>,
+    hook_install_attempted: Option<Instant>,
 }
 
 impl CursorOverlay {
@@ -305,7 +426,8 @@ impl CursorOverlay {
             };
             RegisterClassW(&wc);
 
-            let (vx, vy, vw, vh) = virtual_screen_rect();
+            let (bounds, autohide_strips) = overlay_bounds_for_scope(OverlayScope::DesktopOnly);
+            let (vx, vy, vw, vh) = (bounds.left, bounds.top, bounds.width(), bounds.height());
             let ex_style = overlay_window_ex_style();
             let hwnd = CreateWindowExW(
                 ex_style,
@@ -334,6 +456,9 @@ impl CursorOverlay {
                 vy,
                 vw,
                 vh,
+                last_scope: OverlayScope::DesktopOnly,
+                autohide_strips,
+                last_bounds_refresh: Instant::now(),
                 canvas: Canvas::new(1, 1),
                 dib: None,
                 engine: EffectEngine::new(0xA7C5_912B_4401_D3EF),
@@ -351,6 +476,7 @@ impl CursorOverlay {
                 log_reasons: HashMap::new(),
                 capture_cooldown_until: None,
                 win_event_hooks: Vec::new(),
+                hook_install_attempted: None,
             })
         }
     }
@@ -367,19 +493,27 @@ impl CursorOverlay {
     }
 
     fn install_win_event_hooks(&mut self) {
-        if !self.win_event_hooks.is_empty() {
+        if self.win_event_hooks.len() >= WIN_EVENT_TYPES.len() {
             return;
         }
-        CAPTURE_EVENT_SEEN.store(false, Ordering::Release);
+        let now = Instant::now();
+        if self
+            .hook_install_attempted
+            .is_some_and(|at| now.duration_since(at) < HOOK_RETRY_BACKOFF)
+        {
+            return;
+        }
+        if self.win_event_hooks.is_empty() {
+            CAPTURE_EVENT_SEEN.store(false, Ordering::Release);
+        }
+        self.hook_install_attempted = Some(now);
         let mut failed = 0usize;
         // SAFETY: Registers out-of-context WinEvent hooks for this thread's message loop.
         unsafe {
-            for event in [
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_OBJECT_CREATE,
-                EVENT_OBJECT_SHOW,
-                EVENT_OBJECT_UNCLOAKED,
-            ] {
+            for event in WIN_EVENT_TYPES {
+                if self.win_event_hooks.iter().any(|(ev, _)| *ev == event) {
+                    continue;
+                }
                 let hook = SetWinEventHook(
                     event,
                     event,
@@ -392,7 +526,7 @@ impl CursorOverlay {
                 if hook.is_invalid() {
                     failed += 1;
                 } else {
-                    self.win_event_hooks.push(hook);
+                    self.win_event_hooks.push((event, hook));
                 }
             }
         }
@@ -407,9 +541,10 @@ impl CursorOverlay {
 
     fn uninstall_win_event_hooks(&mut self) {
         CAPTURE_EVENT_SEEN.store(false, Ordering::Release);
+        self.hook_install_attempted = None;
         // SAFETY: Unhooks out-of-context WinEvent hooks owned by this thread.
         unsafe {
-            for hook in self.win_event_hooks.drain(..) {
+            for (_, hook) in self.win_event_hooks.drain(..) {
                 let _ = UnhookWinEvent(hook);
             }
         }
@@ -419,22 +554,79 @@ impl CursorOverlay {
         poll_wait_for_state(self.paused_by_env, self.fast_mode)
     }
 
+    fn clear_surface_once(&mut self) {
+        if !self.cleared_while_idle {
+            self.clear_surface();
+            self.cleared_while_idle = true;
+        }
+    }
+
+    fn apply_capture_trigger(&mut self, trigger: CaptureTrigger, now: Instant) -> bool {
+        match trigger {
+            CaptureTrigger::PrintScreen => {
+                let until = now + CAPTURE_COOLDOWN;
+                self.capture_cooldown_until =
+                    Some(self.capture_cooldown_until.map_or(until, |c| c.max(until)));
+                self.log_rate_limited(
+                    "prtsc",
+                    "INFO",
+                    "Cursor overlay suppressed (1500ms): PrintScreen (VK_SNAPSHOT)",
+                );
+            }
+            CaptureTrigger::WinShiftS => {
+                let until = now + CAPTURE_COOLDOWN;
+                self.capture_cooldown_until =
+                    Some(self.capture_cooldown_until.map_or(until, |c| c.max(until)));
+                self.log_rate_limited(
+                    "win_shift_s",
+                    "INFO",
+                    "Cursor overlay suppressed (1500ms): Win+Shift+S",
+                );
+            }
+            CaptureTrigger::WinShiftPreHide => {
+                let until = now + PRE_HIDE_COOLDOWN;
+                self.capture_cooldown_until =
+                    Some(self.capture_cooldown_until.map_or(until, |c| c.max(until)));
+                self.log_rate_limited(
+                    "win_shift_pre",
+                    "INFO",
+                    "Cursor overlay pre-hidden (600ms): Win+Shift held",
+                );
+            }
+            CaptureTrigger::None => return false,
+        }
+        self.paused_by_env = true;
+        self.hide();
+        self.engine.clear();
+        self.clear_surface_once();
+        true
+    }
+
     pub fn apply_settings(&mut self, settings: &CursorSettings) {
+        self.last_scope = settings.scope;
         if settings.effect == CursorEffectKind::None {
             self.release_and_hide();
             return;
         }
         self.install_win_event_hooks();
-        self.sync_bounds();
+        self.sync_bounds_for_scope(settings.scope);
         self.canvas.resize(self.vw, self.vh);
-        self.last_tick = Instant::now();
+        let now = Instant::now();
+        self.last_tick = now;
         self.cleared_while_idle = false;
-        self.last_env_check = Instant::now() - ENV_CHECK_INTERVAL;
+        self.last_env_check = now - ENV_CHECK_INTERVAL;
         let event_seen = CAPTURE_EVENT_SEEN.swap(false, Ordering::AcqRel);
-        let hotkey_blocked = current_capture_hotkey(&mut self.was_snapshot_down)
-            != CaptureTrigger::None
-            || capture_cooldown_active(self.last_tick, self.capture_cooldown_until);
-        self.paused_by_env = hotkey_blocked || event_seen || should_pause_env(settings);
+        if event_seen {
+            let until = now + PRE_HIDE_COOLDOWN;
+            self.capture_cooldown_until =
+                Some(self.capture_cooldown_until.map_or(until, |c| c.max(until)));
+            self.last_env_check = now;
+        }
+        let trigger = current_capture_hotkey(&mut self.was_snapshot_down);
+        let hotkey_blocked = self.apply_capture_trigger(trigger, now)
+            || capture_cooldown_active(now, self.capture_cooldown_until);
+        self.paused_by_env =
+            hotkey_blocked || event_seen || should_pause_env(settings, &self.autohide_strips);
         if self.paused_by_env || self.engine.is_idle(settings) {
             // Do not keep an empty fullscreen WS_VISIBLE window hovering while idle or capturing.
             self.hide();
@@ -473,7 +665,14 @@ impl CursorOverlay {
     }
 
     pub fn sync_bounds(&mut self) {
-        let (vx, vy, vw, vh) = virtual_screen_rect();
+        self.sync_bounds_for_scope(self.last_scope);
+    }
+
+    fn sync_bounds_for_scope(&mut self, scope: OverlayScope) {
+        self.last_bounds_refresh = Instant::now();
+        let (bounds, strips) = overlay_bounds_for_scope(scope);
+        self.autohide_strips = strips;
+        let (vx, vy, vw, vh) = (bounds.left, bounds.top, bounds.width(), bounds.height());
         if vx != self.vx || vy != self.vy || vw != self.vw || vh != self.vh {
             self.vx = vx;
             self.vy = vy;
@@ -483,7 +682,7 @@ impl CursorOverlay {
                 self.canvas.resize(vw, vh);
             }
             self.dib = None;
-            // SAFETY: Updates overlay window position/size to match virtual screen.
+            // SAFETY: Updates overlay window position/size to match computed bounds.
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -500,10 +699,11 @@ impl CursorOverlay {
 
     fn position_window(&mut self, settings: &CursorSettings) -> bool {
         let now = Instant::now();
-        if current_capture_hotkey(&mut self.was_snapshot_down) != CaptureTrigger::None
+        let trigger = current_capture_hotkey(&mut self.was_snapshot_down);
+        if self.apply_capture_trigger(trigger, now)
             || capture_cooldown_active(now, self.capture_cooldown_until)
             || CAPTURE_EVENT_SEEN.load(Ordering::Acquire)
-            || should_pause_env(settings)
+            || should_pause_env(settings, &self.autohide_strips)
         {
             self.paused_by_env = true;
             self.hide();
@@ -513,17 +713,37 @@ impl CursorOverlay {
         // SAFETY: Updates Z-order using valid top-level window handles without activating.
         unsafe {
             let insert_after = match settings.scope {
-                OverlayScope::Everywhere => HWND_TOPMOST,
+                OverlayScope::Everywhere => {
+                    // Ensure the overlay is inside the TOPMOST band, then place it strictly
+                    // below Shell_TrayWnd / Shell_SecondaryTrayWnd so revealed/auto-hide
+                    // taskbars remain clickable and visible above cursor effects.
+                    let ex_style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+                    if (ex_style & WS_EX_TOPMOST.0 as isize) == 0 {
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
+                    everywhere_insert_after(self.hwnd)
+                }
                 OverlayScope::DesktopOnly => {
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        Some(HWND_NOTOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                    );
+                    let ex_style = GetWindowLongPtrW(self.hwnd, GWL_EXSTYLE);
+                    if (ex_style & WS_EX_TOPMOST.0 as isize) != 0 {
+                        let _ = SetWindowPos(
+                            self.hwnd,
+                            Some(HWND_NOTOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        );
+                    }
                     desktop_insert_after(self.hwnd)
                 }
             };
@@ -549,7 +769,8 @@ impl CursorOverlay {
             }
             return false;
         }
-        if self.win_event_hooks.is_empty() {
+        self.last_scope = settings.scope;
+        if self.win_event_hooks.len() < WIN_EVENT_TYPES.len() {
             self.install_win_event_hooks();
         }
 
@@ -557,53 +778,15 @@ impl CursorOverlay {
         let dt = (now - self.last_tick).as_secs_f32().clamp(0.001, 0.05);
         self.last_tick = now;
 
+        if settings.scope == OverlayScope::Everywhere
+            && now.duration_since(self.last_bounds_refresh) >= BOUNDS_REFRESH_INTERVAL
+        {
+            self.sync_bounds_for_scope(settings.scope);
+        }
+
         // Check Win+Shift, Win+Shift+S, and VK_SNAPSHOT (no keyboard hook, never swallows keys).
         let trigger = current_capture_hotkey(&mut self.was_snapshot_down);
-        match trigger {
-            CaptureTrigger::PrintScreen => {
-                let until = now + CAPTURE_COOLDOWN;
-                self.capture_cooldown_until =
-                    Some(self.capture_cooldown_until.map_or(until, |c| c.max(until)));
-                self.log_rate_limited(
-                    "prtsc",
-                    "INFO",
-                    "Cursor overlay suppressed (1500ms): PrintScreen (VK_SNAPSHOT)",
-                );
-                self.paused_by_env = true;
-                self.hide();
-                self.engine.clear();
-                self.clear_surface();
-            }
-            CaptureTrigger::WinShiftS => {
-                let until = now + CAPTURE_COOLDOWN;
-                self.capture_cooldown_until =
-                    Some(self.capture_cooldown_until.map_or(until, |c| c.max(until)));
-                self.log_rate_limited(
-                    "win_shift_s",
-                    "INFO",
-                    "Cursor overlay suppressed (1500ms): Win+Shift+S",
-                );
-                self.paused_by_env = true;
-                self.hide();
-                self.engine.clear();
-                self.clear_surface();
-            }
-            CaptureTrigger::WinShiftPreHide => {
-                let until = now + PRE_HIDE_COOLDOWN;
-                self.capture_cooldown_until =
-                    Some(self.capture_cooldown_until.map_or(until, |c| c.max(until)));
-                self.log_rate_limited(
-                    "win_shift_pre",
-                    "INFO",
-                    "Cursor overlay pre-hidden (600ms): Win+Shift held",
-                );
-                self.paused_by_env = true;
-                self.hide();
-                self.engine.clear();
-                self.clear_surface();
-            }
-            CaptureTrigger::None => {}
-        }
+        self.apply_capture_trigger(trigger, now);
 
         if CAPTURE_EVENT_SEEN.swap(false, Ordering::AcqRel) {
             if !self.logged_capture_window {
@@ -620,7 +803,7 @@ impl CursorOverlay {
             self.last_env_check = now;
             self.hide();
             self.engine.clear();
-            self.clear_surface();
+            self.clear_surface_once();
         }
 
         let in_cooldown = capture_cooldown_active(now, self.capture_cooldown_until);
@@ -631,7 +814,10 @@ impl CursorOverlay {
         // Foreground capture check runs every active tick; full EnumWindows runs at most every 100ms
         // (and never repeatedly while capture cooldown already forces pause).
         let fg_desc = foreground_capture_window_desc();
+        let cursor_in_autohide_strip = settings.scope == OverlayScope::Everywhere
+            && cursor_inside_strips(&self.autohide_strips);
         if fg_desc.is_some()
+            || cursor_in_autohide_strip
             || (!in_cooldown && now.duration_since(self.last_env_check) >= ENV_CHECK_INTERVAL)
         {
             self.last_env_check = now;
@@ -649,6 +835,7 @@ impl CursorOverlay {
                 self.logged_capture_window = false;
             }
             let should_pause = in_cooldown
+                || cursor_in_autohide_strip
                 || snipping_desc.is_some()
                 || (settings.pause_on_fullscreen && is_fullscreen_app_active())
                 || (settings.scope == OverlayScope::DesktopOnly && !is_desktop_foreground());
@@ -657,14 +844,14 @@ impl CursorOverlay {
                 if should_pause {
                     self.hide();
                     self.engine.clear();
-                    self.clear_surface();
+                    self.clear_surface_once();
                 }
             }
         } else if in_cooldown && !self.paused_by_env {
             self.paused_by_env = true;
             self.hide();
             self.engine.clear();
-            self.clear_surface();
+            self.clear_surface_once();
         }
 
         if self.paused_by_env {
@@ -721,11 +908,11 @@ impl CursorOverlay {
                 }
                 if !self.visible {
                     self.last_env_check = now;
-                    if should_pause_env(settings) {
+                    if should_pause_env(settings, &self.autohide_strips) {
                         self.paused_by_env = true;
                         self.hide();
                         self.engine.clear();
-                        self.clear_surface();
+                        self.clear_surface_once();
                         self.fast_mode = false;
                         return false;
                     }
@@ -812,7 +999,7 @@ impl Drop for CursorOverlay {
         CAPTURE_EVENT_SEEN.store(false, Ordering::Release);
         // SAFETY: Unhooks out-of-context WinEvent hooks registered on this thread before destroying the HWND.
         unsafe {
-            for hook in self.win_event_hooks.drain(..) {
+            for (_, hook) in self.win_event_hooks.drain(..) {
                 let _ = UnhookWinEvent(hook);
             }
             let _ = DestroyWindow(self.hwnd);
@@ -820,15 +1007,234 @@ impl Drop for CursorOverlay {
     }
 }
 
-fn virtual_screen_rect() -> (i32, i32, i32, i32) {
+fn virtual_screen_rect() -> PixelRect {
     // SAFETY: Standard GetSystemMetrics queries for virtual screen bounds.
     unsafe {
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
         let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-        (vx, vy, vw, vh)
+        PixelRect {
+            left: vx,
+            top: vy,
+            right: vx + vw,
+            bottom: vy + vh,
+        }
     }
+}
+
+fn appbar_edge_from_u32(edge: u32) -> Option<TaskbarEdge> {
+    match edge {
+        ABE_LEFT => Some(TaskbarEdge::Left),
+        ABE_TOP => Some(TaskbarEdge::Top),
+        ABE_RIGHT => Some(TaskbarEdge::Right),
+        ABE_BOTTOM => Some(TaskbarEdge::Bottom),
+        _ => None,
+    }
+}
+
+fn edge_for_tray_on_monitor(tray: RECT, mon: PixelRect) -> TaskbarEdge {
+    let w = (tray.right - tray.left).abs();
+    let h = (tray.bottom - tray.top).abs();
+    if h >= w {
+        let cx = (tray.left + tray.right) / 2;
+        if cx <= (mon.left + mon.right) / 2 {
+            TaskbarEdge::Left
+        } else {
+            TaskbarEdge::Right
+        }
+    } else {
+        let cy = (tray.top + tray.bottom) / 2;
+        if cy <= (mon.top + mon.bottom) / 2 {
+            TaskbarEdge::Top
+        } else {
+            TaskbarEdge::Bottom
+        }
+    }
+}
+
+fn query_monitor_taskbars() -> Vec<MonitorTaskbar> {
+    let mut monitors: Vec<PixelRect> = Vec::new();
+    unsafe extern "system" fn enum_mon_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _lprect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Valid `MONITORINFO` and stack `Vec<PixelRect>` pointer for EnumDisplayMonitors.
+        unsafe {
+            if GetMonitorInfoW(hmon, &raw mut mi).as_bool() {
+                let out = &mut *(lparam.0 as *mut Vec<PixelRect>);
+                out.push(PixelRect {
+                    left: mi.rcMonitor.left,
+                    top: mi.rcMonitor.top,
+                    right: mi.rcMonitor.right,
+                    bottom: mi.rcMonitor.bottom,
+                });
+            }
+        }
+        BOOL(1)
+    }
+    // SAFETY: Enumerates active display monitors into stack-owned `monitors`.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_mon_proc),
+            LPARAM((&raw mut monitors) as isize),
+        );
+    }
+
+    let mut abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Queries global taskbar auto-hide state via SHAppBarMessage.
+    let auto_hide =
+        (unsafe { SHAppBarMessage(ABM_GETSTATE, &raw mut abd) } & ABS_AUTOHIDE as usize) != 0;
+    if !auto_hide {
+        return monitors
+            .into_iter()
+            .map(|monitor| MonitorTaskbar {
+                monitor,
+                auto_hide_edge: None,
+            })
+            .collect();
+    }
+
+    let mut pos_abd = APPBARDATA {
+        cbSize: std::mem::size_of::<APPBARDATA>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Queries primary taskbar edge & rect via SHAppBarMessage.
+    let has_primary = unsafe { SHAppBarMessage(ABM_GETTASKBARPOS, &raw mut pos_abd) } != 0;
+    let primary_edge = if has_primary {
+        appbar_edge_from_u32(pos_abd.uEdge)
+    } else {
+        Some(TaskbarEdge::Bottom)
+    };
+    let primary_mon_rect = if let Ok(tray) = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }
+        && !tray.is_invalid()
+    {
+        let hmon = unsafe { MonitorFromWindow(tray, MONITOR_DEFAULTTONEAREST) };
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, &raw mut mi) }.as_bool() {
+            Some(PixelRect {
+                left: mi.rcMonitor.left,
+                top: mi.rcMonitor.top,
+                right: mi.rcMonitor.right,
+                bottom: mi.rcMonitor.bottom,
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut secondary_trays: Vec<(PixelRect, TaskbarEdge)> = Vec::new();
+    let mut prev: Option<HWND> = None;
+    // SAFETY: Enumerates secondary taskbar HWNDs (`Shell_SecondaryTrayWnd`).
+    unsafe {
+        while let Ok(sec) = FindWindowExW(None, prev, w!("Shell_SecondaryTrayWnd"), None) {
+            if sec.is_invalid() {
+                break;
+            }
+            let mut r = RECT::default();
+            let hmon = MonitorFromWindow(sec, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetWindowRect(sec, &raw mut r).is_ok()
+                && GetMonitorInfoW(hmon, &raw mut mi).as_bool()
+            {
+                let mon = PixelRect {
+                    left: mi.rcMonitor.left,
+                    top: mi.rcMonitor.top,
+                    right: mi.rcMonitor.right,
+                    bottom: mi.rcMonitor.bottom,
+                };
+                secondary_trays.push((mon, edge_for_tray_on_monitor(r, mon)));
+            }
+            prev = Some(sec);
+        }
+    }
+
+    monitors
+        .into_iter()
+        .map(|mon| {
+            let edge = if primary_mon_rect.is_some_and(|pm| pm == mon) {
+                primary_edge
+            } else if let Some((_, sec_edge)) = secondary_trays.iter().find(|(sm, _)| *sm == mon) {
+                Some(*sec_edge)
+            } else {
+                None
+            };
+            MonitorTaskbar {
+                monitor: mon,
+                auto_hide_edge: edge,
+            }
+        })
+        .collect()
+}
+
+fn overlay_bounds_for_scope(scope: OverlayScope) -> (PixelRect, Vec<PixelRect>) {
+    let vr = virtual_screen_rect();
+    if scope == OverlayScope::DesktopOnly {
+        return (vr, Vec::new());
+    }
+    let monitors = query_monitor_taskbars();
+    compute_overlay_bounds(vr, &monitors, scope)
+}
+
+fn cursor_inside_strips(strips: &[PixelRect]) -> bool {
+    if strips.is_empty() {
+        return false;
+    }
+    let mut pt = POINT::default();
+    // SAFETY: Read-only pointer position query.
+    if unsafe { GetCursorPos(&mut pt) }.is_err() {
+        return false;
+    }
+    strips.iter().any(|s| s.contains(pt.x, pt.y))
+}
+
+unsafe fn everywhere_insert_after(self_hwnd: HWND) -> HWND {
+    let mut lowest_tray: Option<HWND> = None;
+    // SAFETY: Checks Shell_TrayWnd and Shell_SecondaryTrayWnd read-only so we stack
+    // immediately below topmost taskbars while remaining above normal/maximized apps.
+    unsafe {
+        if let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None)
+            && !tray.is_invalid()
+            && tray != self_hwnd
+            && IsWindowVisible(tray).as_bool()
+            && (GetWindowLongPtrW(tray, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0
+        {
+            lowest_tray = Some(tray);
+        }
+        let mut prev: Option<HWND> = None;
+        while let Ok(sec) = FindWindowExW(None, prev, w!("Shell_SecondaryTrayWnd"), None) {
+            if sec.is_invalid() {
+                break;
+            }
+            if sec != self_hwnd
+                && IsWindowVisible(sec).as_bool()
+                && (GetWindowLongPtrW(sec, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize) != 0
+            {
+                lowest_tray = Some(sec);
+            }
+            prev = Some(sec);
+        }
+    }
+    lowest_tray.unwrap_or(HWND_TOPMOST)
 }
 
 fn find_desktop_top_level() -> Option<HWND> {
@@ -923,8 +1329,9 @@ fn current_capture_hotkey(was_snapshot_down: &mut bool) -> CaptureTrigger {
     }
 }
 
-fn should_pause_env(settings: &CursorSettings) -> bool {
+fn should_pause_env(settings: &CursorSettings, autohide_strips: &[PixelRect]) -> bool {
     is_snipping_overlay_active()
+        || (settings.scope == OverlayScope::Everywhere && cursor_inside_strips(autohide_strips))
         || (settings.pause_on_fullscreen && is_fullscreen_app_active())
         || (settings.scope == OverlayScope::DesktopOnly && !is_desktop_foreground())
 }
@@ -1009,7 +1416,7 @@ fn window_process_filename(hwnd: HWND) -> Option<String> {
             .filter(|(_, ts)| now.duration_since(*ts) < PID_CACHE_TTL)
             .map(|(name, _)| name.clone())
     }) {
-        return cached;
+        return Some(cached);
     }
 
     // SAFETY: Read-only Win32 process query on miss.
@@ -1034,13 +1441,20 @@ fn window_process_filename(hwnd: HWND) -> Option<String> {
                 full.rsplit(['\\', '/']).next().map(str::to_string)
             })
     };
-    PID_NAME_CACHE.with(|cell| {
-        let mut map = cell.borrow_mut();
-        if map.len() >= 128 {
-            map.retain(|_, (_, ts)| now.duration_since(*ts) < PID_CACHE_TTL);
-        }
-        map.insert(pid, (resolved.clone(), now));
-    });
+    if let Some(ref name) = resolved {
+        PID_NAME_CACHE.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if map.len() >= PID_CACHE_MAX_ENTRIES {
+                map.retain(|_, (_, ts)| now.duration_since(*ts) < PID_CACHE_TTL);
+            }
+            if map.len() >= PID_CACHE_MAX_ENTRIES
+                && let Some(oldest_pid) = map.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| *k)
+            {
+                map.remove(&oldest_pid);
+            }
+            map.insert(pid, (name.clone(), now));
+        });
+    }
     resolved
 }
 
@@ -1400,5 +1814,138 @@ mod tests {
             now + Duration::from_secs(11),
             LOG_RATE_LIMIT
         ));
+    }
+
+    #[test]
+    fn everywhere_overlay_bounds_inset_autohide_taskbar_edges() {
+        let single = PixelRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        // Non-autohide leaves virtual bounds unchanged with zero trigger strips.
+        let (bounds, strips) = compute_overlay_bounds(
+            single,
+            &[MonitorTaskbar {
+                monitor: single,
+                auto_hide_edge: None,
+            }],
+            OverlayScope::Everywhere,
+        );
+        assert_eq!(bounds, single);
+        assert!(strips.is_empty());
+
+        // DesktopOnly also leaves virtual bounds untouched.
+        let (desk_bounds, desk_strips) = compute_overlay_bounds(
+            single,
+            &[MonitorTaskbar {
+                monitor: single,
+                auto_hide_edge: Some(TaskbarEdge::Bottom),
+            }],
+            OverlayScope::DesktopOnly,
+        );
+        assert_eq!(desk_bounds, single);
+        assert!(desk_strips.is_empty());
+
+        // Every auto-hide edge (Bottom, Top, Left, Right) insets by AUTOHIDE_EDGE_INSET_PX.
+        for (edge, expected) in [
+            (
+                TaskbarEdge::Bottom,
+                PixelRect {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1078,
+                },
+            ),
+            (
+                TaskbarEdge::Top,
+                PixelRect {
+                    left: 0,
+                    top: 2,
+                    right: 1920,
+                    bottom: 1080,
+                },
+            ),
+            (
+                TaskbarEdge::Left,
+                PixelRect {
+                    left: 2,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                },
+            ),
+            (
+                TaskbarEdge::Right,
+                PixelRect {
+                    left: 0,
+                    top: 0,
+                    right: 1918,
+                    bottom: 1080,
+                },
+            ),
+        ] {
+            let (out, out_strips) = compute_overlay_bounds(
+                single,
+                &[MonitorTaskbar {
+                    monitor: single,
+                    auto_hide_edge: Some(edge),
+                }],
+                OverlayScope::Everywhere,
+            );
+            assert_eq!(out, expected, "edge {edge:?}");
+            assert_eq!(out_strips.len(), 1);
+            assert!(out_strips[0].width() >= 2 || out_strips[0].height() >= 2);
+        }
+
+        // Multi-monitor: asymmetric dual monitors record strips on every auto-hide monitor
+        // and inset outer edges where applicable.
+        let mon_left = PixelRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let mon_right = PixelRect {
+            left: 1920,
+            top: 0,
+            right: 4480,
+            bottom: 1440,
+        };
+        let vr = PixelRect {
+            left: 0,
+            top: 0,
+            right: 4480,
+            bottom: 1440,
+        };
+        let (dual_bounds, dual_strips) = compute_overlay_bounds(
+            vr,
+            &[
+                MonitorTaskbar {
+                    monitor: mon_left,
+                    auto_hide_edge: Some(TaskbarEdge::Bottom),
+                },
+                MonitorTaskbar {
+                    monitor: mon_right,
+                    auto_hide_edge: Some(TaskbarEdge::Right),
+                },
+            ],
+            OverlayScope::Everywhere,
+        );
+        assert_eq!(
+            dual_bounds,
+            PixelRect {
+                left: 0,
+                top: 0,
+                right: 4478,
+                bottom: 1440,
+            }
+        );
+        assert_eq!(dual_strips.len(), 2);
+        assert!(dual_strips[0].contains(500, 1079));
+        assert!(!dual_strips[0].contains(500, 1077));
+        assert!(dual_strips[1].contains(4479, 500));
     }
 }

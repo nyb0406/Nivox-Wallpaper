@@ -1,5 +1,5 @@
-Nivox Wallpaper v0.1.9 (Windows x64)
-====================================
+Nivox Wallpaper v0.1.10 (Windows x64)
+=====================================
 
 How to Run
 ----------

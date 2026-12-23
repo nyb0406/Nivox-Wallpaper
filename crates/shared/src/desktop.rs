@@ -196,21 +196,31 @@ enum ScheduledTaskState {
     Missing,
     Enabled,
     Disabled,
+    QueryFailed,
 }
 
 fn parse_task_xml_enabled(xml: &str) -> bool {
     let compact: String = xml.chars().filter(|c| !c.is_whitespace()).collect();
-    !compact
-        .to_ascii_lowercase()
-        .contains("<enabled>false</enabled>")
+    let lower = compact.to_ascii_lowercase();
+    let scope = match (lower.find("<settings>"), lower.find("</settings>")) {
+        (Some(start), Some(end)) if start < end => &lower[start..end],
+        _ => return true,
+    };
+    !scope.contains("<enabled>false</enabled>")
 }
 
 fn scheduled_task_state() -> ScheduledTaskState {
     let Ok(output) = task_command(["/Query", "/TN", TASK_NAME, "/XML"]) else {
-        return ScheduledTaskState::Missing;
+        return ScheduledTaskState::QueryFailed;
     };
     if !output.status.success() {
-        return ScheduledTaskState::Missing;
+        let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        let stdout = String::from_utf8_lossy(&output.stdout).to_ascii_lowercase();
+        let combined = format!("{stderr} {stdout}");
+        if combined.contains("cannot find") || combined.contains("does not exist") {
+            return ScheduledTaskState::Missing;
+        }
+        return ScheduledTaskState::QueryFailed;
     }
     let xml = String::from_utf8_lossy(&output.stdout);
     if parse_task_xml_enabled(&xml) {
@@ -221,7 +231,10 @@ fn scheduled_task_state() -> ScheduledTaskState {
 }
 
 fn task_exists() -> bool {
-    scheduled_task_state() != ScheduledTaskState::Missing
+    matches!(
+        scheduled_task_state(),
+        ScheduledTaskState::Enabled | ScheduledTaskState::Disabled
+    )
 }
 
 fn has_run_startup_value(name: windows::core::PCWSTR) -> bool {
@@ -330,7 +343,10 @@ pub fn should_auto_register_startup(exe: &Path, start_with_windows: bool) -> boo
     if cfg!(test) || !start_with_windows || is_dev_or_test_exe(exe) {
         return false;
     }
-    scheduled_task_state() != ScheduledTaskState::Disabled
+    !matches!(
+        scheduled_task_state(),
+        ScheduledTaskState::Disabled | ScheduledTaskState::QueryFailed
+    )
 }
 
 fn is_dev_or_test_exe(exe: &Path) -> bool {
@@ -457,6 +473,10 @@ mod tests {
             "<Task><Settings><Enabled>true</Enabled></Settings></Task>"
         ));
         assert!(parse_task_xml_enabled("<Task><Settings></Settings></Task>"));
+        // Disabled trigger elements outside <Settings> must not mark the whole task disabled.
+        assert!(parse_task_xml_enabled(
+            "<Task><Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers><Settings><Enabled>true</Enabled></Settings></Task>"
+        ));
         assert!(!parse_task_xml_enabled(
             "<Task><Settings><Enabled>false</Enabled></Settings></Task>"
         ));

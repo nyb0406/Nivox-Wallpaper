@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use nivox_shared::{
     Config, Fps, config_dir, is_valid_web_property_value, merged_lively_properties,
-    read_lively_property_defaults,
+    read_lively_property_defaults, sanitize_brightness,
 };
 use webview2_com::{
     BrowserProcessExitedEventHandler, CreateCoreWebView2ControllerCompletedHandler,
@@ -52,6 +52,8 @@ pub struct DesktopWeb {
     suspended: bool,
     last_muted: bool,
     last_fps_cap: u32,
+    desired_brightness: Rc<Cell<f32>>,
+    applied_brightness: Rc<Cell<f32>>,
     last_cursor: Option<(i32, i32)>,
     last_lbutton: bool,
 }
@@ -220,7 +222,16 @@ impl DesktopWeb {
             false
         };
         let props = merged_lively_properties(entry, config.web_properties.get(wallpaper_id));
-        install_navigation_completed(&webview, Rc::clone(&nav_ready), props)?;
+        let initial_brightness = sanitize_brightness(config.brightness);
+        let desired_brightness = Rc::new(Cell::new(initial_brightness));
+        let applied_brightness = Rc::new(Cell::new(initial_brightness));
+        install_navigation_completed(
+            &webview,
+            Rc::clone(&nav_ready),
+            props,
+            Rc::clone(&desired_brightness),
+            Rc::clone(&applied_brightness),
+        )?;
 
         let target_url = format!("https://{VIRTUAL_HOST}/{}", encode_uri_segment(file_name));
         let target_wide = to_wide(target_url.as_ref());
@@ -241,9 +252,26 @@ impl DesktopWeb {
             suspended: false,
             last_muted: muted,
             last_fps_cap: fps_cap,
+            desired_brightness,
+            applied_brightness,
             last_cursor: None,
             last_lbutton: false,
         })
+    }
+
+    pub fn set_brightness(&mut self, brightness: f32) {
+        let clean = sanitize_brightness(brightness);
+        self.desired_brightness.set(clean);
+        if !self.nav_ready.get() || (self.applied_brightness.get() - clean).abs() <= 0.001 {
+            return;
+        }
+        if let Some(wv) = &self.webview {
+            let script = format_brightness_script(clean);
+            let wide = to_wide(script.as_ref());
+            // SAFETY: `wide` is NUL-terminated UTF-16 containing a validated numeric literal.
+            let _ = unsafe { wv.ExecuteScript(PCWSTR(wide.as_ptr()), None) };
+            self.applied_brightness.set(clean);
+        }
     }
 
     pub fn set_fps(&mut self, fps: Fps) {
@@ -354,6 +382,7 @@ impl DesktopWeb {
     pub fn tick(&mut self, config: &Config) -> Result<()> {
         self.set_muted(config.muted || config.volume == 0);
         self.set_fps(config.fps);
+        self.set_brightness(config.brightness);
         if self.is_occluded() {
             self.set_suspended(true);
             return Ok(());
@@ -604,10 +633,19 @@ if(origRAF){{
     Ok(())
 }
 
+fn format_brightness_script(brightness: f32) -> String {
+    let val = sanitize_brightness(brightness);
+    format!(
+        "(function(){{var d=document.documentElement;if(!d)return;var cur=(d.style.filter||'').replace(/\\bbrightness\\([^)]*\\)/g,'').replace(/\\s+/g,' ').trim();var b={val:.3};d.style.filter=Math.abs(b-1.0)<=0.001?cur:((cur?cur+' ':'')+'brightness('+b.toFixed(3)+')');}})();"
+    )
+}
+
 fn install_navigation_completed(
     webview: &ICoreWebView2,
     nav_ready: Rc<Cell<bool>>,
     props: Vec<(String, serde_json::Value)>,
+    desired_brightness: Rc<Cell<f32>>,
+    applied_brightness: Rc<Cell<f32>>,
 ) -> Result<()> {
     let completed = NavigationCompletedEventHandler::create(Box::new(move |wv, args| {
         let ok = args
@@ -670,6 +708,11 @@ if(!window.__nivoxMouse){
             init_js.push('}');
         }
         init_js.push_str("})();");
+        let brightness = sanitize_brightness(desired_brightness.get());
+        if (brightness - 1.0).abs() > 0.001 {
+            init_js.push_str(&format_brightness_script(brightness));
+        }
+        applied_brightness.set(brightness);
         let wide = to_wide(init_js.as_ref());
         // SAFETY: `wide` is NUL-terminated UTF-16.
         let _ = unsafe { wv.ExecuteScript(PCWSTR(wide.as_ptr()), None) };
@@ -797,5 +840,18 @@ mod tests {
             encode_uri_segment("sleepy cat #1.html"),
             "sleepy%20cat%20%231.html"
         );
+    }
+
+    #[test]
+    fn brightness_script_formats_safe_clamped_filter() {
+        let low = format_brightness_script(0.0);
+        assert!(low.contains("0.100"));
+        let high = format_brightness_script(f32::INFINITY);
+        assert!(high.contains("1.000"));
+        let max_v = format_brightness_script(9.0);
+        assert!(max_v.contains("2.000"));
+        let mid = format_brightness_script(0.65);
+        assert!(mid.contains("0.650"));
+        assert!(mid.contains("d.style.filter="));
     }
 }

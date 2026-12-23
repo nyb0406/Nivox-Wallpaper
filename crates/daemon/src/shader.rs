@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    cell::Cell,
+    cell::{Cell, RefCell},
     fs,
     num::NonZeroIsize,
     path::Path,
@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use nivox_shared::{
-    Config, Kind, Scaling, ShaderScale, Wallpaper,
+    Config, Kind, Scaling, ShaderScale, Wallpaper, sanitize_brightness,
     shaders::{
         MAX_SHADER_BYTES, VERTEX, VERTEX_HLSL, compile_hlsl, find_precompiled_spirv, read_hlsl,
         uniforms, validate_wgsl_source,
@@ -297,6 +297,235 @@ impl Shader {
     }
 }
 
+const BRIGHTNESS_BLIT_WGSL: &str = r"
+struct Varyings {
+    @builtin(position) position: vec4f,
+    @location(0) uv: vec2f,
+}
+struct BlitParams {
+    brightness: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+}
+@group(0) @binding(0) var src_tex: texture_2d<f32>;
+@group(0) @binding(1) var src_samp: sampler;
+@group(0) @binding(2) var<uniform> params: BlitParams;
+@vertex fn vs_main(@builtin(vertex_index) index: u32) -> Varyings {
+    let uv = vec2f(f32((index << 1u) & 2u), f32(index & 2u));
+    return Varyings(vec4f(uv * vec2f(2, -2) + vec2f(-1, 1), 0, 1), uv);
+}
+@fragment fn fs_main(in: Varyings) -> @location(0) vec4f {
+    let c = textureSample(src_tex, src_samp, in.uv);
+    let rgb = clamp(c.rgb * params.brightness, vec3f(0.0), vec3f(1.0));
+    return vec4f(rgb, 1.0);
+}
+";
+
+struct BrightnessPass {
+    pipeline: RenderPipeline,
+    bind_group_layout: BindGroupLayout,
+    sampler: Sampler,
+    uniforms: Buffer,
+    offscreen: Texture,
+    offscreen_view: TextureView,
+    bind_group: BindGroup,
+    width: u32,
+    height: u32,
+    format: TextureFormat,
+}
+
+impl BrightnessPass {
+    fn new(gpu: &Gpu, width: u32, height: u32, format: TextureFormat) -> Self {
+        let d = &gpu.device;
+        let module = d.create_shader_module(ShaderModuleDescriptor {
+            label: Some("Shader brightness blit"),
+            source: ShaderSource::Wgsl(BRIGHTNESS_BLIT_WGSL.into()),
+        });
+        let bind_group_layout = d.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: None,
+            entries: &[
+                BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Texture {
+                        sample_type: TextureSampleType::Float { filterable: true },
+                        view_dimension: TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                    count: None,
+                },
+                BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: ShaderStages::FRAGMENT,
+                    ty: BindingType::Buffer {
+                        ty: BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: BufferSize::new(16),
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = d.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let pipeline = d.create_render_pipeline(&RenderPipelineDescriptor {
+            label: Some("Shader brightness pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: VertexState {
+                module: &module,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(FragmentState {
+                module: &module,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(format.into())],
+            }),
+            primitive: PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let sampler = d.create_sampler(&SamplerDescriptor {
+            label: None,
+            mag_filter: FilterMode::Nearest,
+            min_filter: FilterMode::Nearest,
+            ..Default::default()
+        });
+        let uniforms = d.create_buffer(&BufferDescriptor {
+            label: Some("Brightness uniforms"),
+            size: 16,
+            usage: BufferUsages::UNIFORM | BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (offscreen, offscreen_view, bind_group) = Self::create_target(
+            d,
+            &bind_group_layout,
+            &sampler,
+            &uniforms,
+            width,
+            height,
+            format,
+        );
+        Self {
+            pipeline,
+            bind_group_layout,
+            sampler,
+            uniforms,
+            offscreen,
+            offscreen_view,
+            bind_group,
+            width: width.max(1),
+            height: height.max(1),
+            format,
+        }
+    }
+
+    fn create_target(
+        device: &Device,
+        layout: &BindGroupLayout,
+        sampler: &Sampler,
+        uniforms: &Buffer,
+        width: u32,
+        height: u32,
+        format: TextureFormat,
+    ) -> (Texture, TextureView, BindGroup) {
+        let texture = device.create_texture(&TextureDescriptor {
+            label: Some("Shader brightness offscreen"),
+            size: Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format,
+            usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&TextureViewDescriptor::default());
+        let group = device.create_bind_group(&BindGroupDescriptor {
+            label: None,
+            layout,
+            entries: &[
+                BindGroupEntry {
+                    binding: 0,
+                    resource: BindingResource::TextureView(&view),
+                },
+                BindGroupEntry {
+                    binding: 1,
+                    resource: BindingResource::Sampler(sampler),
+                },
+                BindGroupEntry {
+                    binding: 2,
+                    resource: uniforms.as_entire_binding(),
+                },
+            ],
+        });
+        (texture, view, group)
+    }
+
+    fn ensure_target(&mut self, gpu: &Gpu, width: u32, height: u32, format: TextureFormat) {
+        let w = width.max(1);
+        let h = height.max(1);
+        if self.width == w && self.height == h && self.format == format {
+            return;
+        }
+        let (offscreen, offscreen_view, bind_group) = Self::create_target(
+            &gpu.device,
+            &self.bind_group_layout,
+            &self.sampler,
+            &self.uniforms,
+            w,
+            h,
+            format,
+        );
+        self.offscreen = offscreen;
+        self.offscreen_view = offscreen_view;
+        self.bind_group = bind_group;
+        self.width = w;
+        self.height = h;
+        self.format = format;
+    }
+
+    fn blit(&self, gpu: &Gpu, target: &Texture, brightness: f32, encoder: &mut CommandEncoder) {
+        let data = [sanitize_brightness(brightness), 0.0f32, 0.0, 0.0];
+        gpu.queue
+            .write_buffer(&self.uniforms, 0, bytemuck::cast_slice(&data));
+        let view = target.create_view(&TextureViewDescriptor::default());
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: Operations {
+                    load: LoadOp::Clear(Color::BLACK),
+                    store: StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
 pub struct DesktopShader {
     hwnd: HWND,
     surface: Surface<'static>,
@@ -308,6 +537,7 @@ pub struct DesktopShader {
     origin: [i32; 2],
     window_size: [u32; 2],
     occlusion: Cell<(Instant, bool)>,
+    brightness_pass: RefCell<Option<BrightnessPass>>,
 }
 
 fn client_dimensions(hwnd: HWND, fallback: Bounds) -> (u32, u32) {
@@ -437,6 +667,7 @@ impl DesktopShader {
             origin: [bounds.x, bounds.y],
             window_size: [bounds.width.max(1), bounds.height.max(1)],
             occlusion: Cell::new((Instant::now() - OCCLUSION_POLL_INTERVAL, false)),
+            brightness_pass: RefCell::new(None),
         };
         // Present frame 0 before ShowWindow so newly attached surfaces never flash blank.
         desktop.draw_inner(&Config::default(), [0.0; 4], false)?;
@@ -488,8 +719,20 @@ impl DesktopShader {
             self.source_aspect,
         );
         let mut encoder = self.gpu.device.create_command_encoder(&Default::default());
-        self.shader
-            .draw(&self.gpu, &frame.texture, data, &mut encoder);
+        let brightness = sanitize_brightness(config.brightness);
+        if (brightness - 1.0).abs() <= 0.001 {
+            self.shader
+                .draw(&self.gpu, &frame.texture, data, &mut encoder);
+        } else {
+            let mut slot = self.brightness_pass.borrow_mut();
+            let pass = slot.get_or_insert_with(|| {
+                BrightnessPass::new(&self.gpu, w, h, self.surface_config.format)
+            });
+            pass.ensure_target(&self.gpu, w, h, self.surface_config.format);
+            self.shader
+                .draw(&self.gpu, &pass.offscreen, data, &mut encoder);
+            pass.blit(&self.gpu, &frame.texture, brightness, &mut encoder);
+        }
         self.gpu.queue.submit([encoder.finish()]);
         self.gpu.queue.present(frame);
         Ok(())

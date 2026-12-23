@@ -30,7 +30,7 @@ use nivox_shared::{
     ALL_DISPLAYS, Command, Config, Display, Fps, Kind, RESUME_MESSAGE, Reply, Scaling, Snapshot,
     Wallpaper, append_log, config_dir, config_has_default_match, config_path, displays,
     dpi_awareness, find_web_info_file, is_web_info_filename, listen, read_message,
-    resolve_lively_source, send, set_startup,
+    resolve_lively_source, sanitize_brightness, send, set_startup,
     shaders::{MAX_SHADER_BYTES, read_hlsl},
     should_auto_register_startup, startup_enabled, storage, validate_local_file, validate_safe_id,
     validate_thumbnail_path, write_message,
@@ -228,7 +228,8 @@ fn run() -> Result<()> {
     let proxy_endpoint = endpoint.clone();
     let startup_endpoint = endpoint.clone();
     let seed_endpoint = endpoint.clone();
-    thread::spawn(move || pipe_loop(listener, endpoint));
+    let pipe_endpoint = endpoint.clone();
+    thread::spawn(move || pipe_loop(listener, pipe_endpoint));
     let (proxy_tx, proxy_rx) = mpsc::channel();
     thread::Builder::new()
         .name("Nivox Wallpaper proxy".into())
@@ -343,9 +344,18 @@ fn run() -> Result<()> {
                     let _ = reply.send(daemon.reply(result));
                 }
                 Request::Stop => running = false,
+                Request::StartImport(paths, reply) => {
+                    let lib_snapshot = daemon.config.library.clone();
+                    let import_endpoint = endpoint.clone();
+                    thread::spawn(move || {
+                        import_endpoint.post(Request::Import(
+                            import_files_with_dedup(paths, lib_snapshot),
+                            reply,
+                        ));
+                    });
+                }
                 Request::Import(result, reply) => {
-                    let result =
-                        result.and_then(|(items, errors)| daemon.save_import(items, errors));
+                    let result = result.and_then(|outcome| daemon.save_import(outcome));
                     let _ = reply.send(daemon.reply(result));
                 }
                 Request::SeedResult(outcome) => {
@@ -457,9 +467,16 @@ struct SeedOutcome {
     extra_dir_present: bool,
 }
 
+struct ImportOutcome {
+    accepted: Vec<Wallpaper>,
+    backfilled_hashes: Vec<(String, String)>,
+    errors: Vec<String>,
+}
+
 enum Request {
     Pipe(Command, PipeReply),
-    Import(Result<(Vec<Wallpaper>, Vec<String>)>, PipeReply),
+    StartImport(Vec<PathBuf>, PipeReply),
+    Import(Result<ImportOutcome>, PipeReply),
     SeedResult(SeedOutcome),
     ProxyReady(proxy::Job, std::result::Result<bool, String>),
     Startup(bool),
@@ -523,11 +540,7 @@ fn pipe_loop(listener: interprocess::local_socket::Listener, endpoint: Endpoint)
             let (tx, rx) = mpsc::sync_channel(1);
             match command {
                 Command::Import(paths) => {
-                    // Importing scans media and decodes thumbnails; run off-thread.
-                    let import_endpoint = endpoint.clone();
-                    thread::spawn(move || {
-                        import_endpoint.post(Request::Import(import_files(paths), tx));
-                    });
+                    endpoint.post(Request::StartImport(paths, tx));
                 }
                 command => endpoint.post(Request::Pipe(command, tx)),
             }
@@ -843,7 +856,10 @@ impl Daemon {
             }
             match Engine::new(&self.config, &self.display_list, self.hwnd) {
                 Ok(mut engine) => {
-                    self.queue_proxy_jobs(engine.take_proxy_jobs());
+                    let jobs = engine.take_proxy_jobs();
+                    let resolved = engine.take_resolved_proxies();
+                    self.record_resolved_proxies(resolved);
+                    self.queue_proxy_jobs(jobs);
                     self.engine = Some(engine);
                     self.retry = None;
                     self.retry_failures = 0;
@@ -951,7 +967,7 @@ impl Daemon {
                 .config
                 .library
                 .iter()
-                .any(|other| other.proxy_path.as_deref().is_some_and(|p| p == job.cache));
+                .any(|other| other.proxy_path.contains(&job.cache));
             if !still_referenced && job.cache.exists() {
                 let _ = storage::delete_proxy_files(&[job.cache]);
             }
@@ -963,9 +979,9 @@ impl Daemon {
             .library
             .iter_mut()
             .find(|item| item.id == job.wallpaper_id)
-            && item.proxy_path.as_ref() != Some(&job.cache)
+            && !item.proxy_path.contains(&job.cache)
         {
-            item.proxy_path = Some(job.cache.clone());
+            item.proxy_path.push(job.cache.clone());
             if let Err(err) = self.config.save() {
                 log_error(&format!("Could not persist proxy path: {err:#}"));
             }
@@ -980,7 +996,10 @@ impl Daemon {
         }
         match Engine::new(&self.config, &self.display_list, self.hwnd) {
             Ok(mut engine) => {
-                self.queue_proxy_jobs(engine.take_proxy_jobs());
+                let jobs = engine.take_proxy_jobs();
+                let resolved = engine.take_resolved_proxies();
+                self.record_resolved_proxies(resolved);
+                self.queue_proxy_jobs(jobs);
                 self.engine = Some(engine);
                 self.retry = None;
                 self.error = None;
@@ -994,6 +1013,24 @@ impl Daemon {
                     "Verified playback proxy could not be opened; keeping the current wallpaper: {error:#}"
                 ));
             }
+        }
+    }
+
+    fn record_resolved_proxies(&mut self, resolved: Vec<(String, PathBuf)>) {
+        if resolved.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for (id, path) in resolved {
+            if let Some(item) = self.config.library.iter_mut().find(|w| w.id == id)
+                && !item.proxy_path.contains(&path)
+            {
+                item.proxy_path.push(path);
+                changed = true;
+            }
+        }
+        if changed && let Err(err) = self.config.save() {
+            log_error(&format!("Could not persist resolved proxy paths: {err:#}"));
         }
     }
 
@@ -1271,13 +1308,9 @@ impl Daemon {
                 self.proxy_failed.retain(|_, (wid, _)| wid != &id);
                 let proxy_candidates =
                     storage::collect_unreferenced_proxy_paths(&removed, &remaining);
-                if let Some(ref path) = removed.path {
-                    storage::delete_managed_wallpaper_path(path, &remaining)?;
-                }
-                if let Err(err) = storage::delete_proxy_files(&proxy_candidates) {
-                    log_error(&format!("Failed to delete playback-cache proxy: {err:#}"));
-                }
 
+                // Remove from config first so file-system guards or locks can never strand the
+                // entry in the UI or leave the engine unloaded on an error.
                 config.library.remove(index);
                 deleted_thumbnail = removed.thumbnail;
                 config.web_properties.remove(&id);
@@ -1289,7 +1322,42 @@ impl Daemon {
                         .map(|item| item.id.clone())
                         .unwrap_or_default();
                 }
-                Some("Wallpaper removed from library".into())
+
+                let mut cleanup_note: Option<&'static str> = None;
+                if let Some(ref path) = removed.path {
+                    match storage::delete_managed_wallpaper_path(path, &remaining) {
+                        Ok(storage::DeleteOutcome::SkippedUnmanaged) => {
+                            append_log(
+                                "daemon.log",
+                                "WARN",
+                                &format!(
+                                    "Removed library entry {id}; skipped deleting unmanaged files at {}",
+                                    path.display()
+                                ),
+                            );
+                            cleanup_note =
+                                Some("Wallpaper removed from library (unmanaged folder preserved)");
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            log_error(&format!(
+                                "Removed library entry {id}, but cleanup failed for {}: {err:#}",
+                                path.display()
+                            ));
+                            cleanup_note = Some(
+                                "Wallpaper removed from library (disk cleanup failed; see log)",
+                            );
+                        }
+                    }
+                }
+                if let Err(err) = storage::delete_proxy_files(&proxy_candidates) {
+                    log_error(&format!("Failed to delete playback-cache proxy: {err:#}"));
+                }
+                Some(
+                    cleanup_note
+                        .unwrap_or("Wallpaper removed from library")
+                        .into(),
+                )
             }
             Command::Pause(paused) => {
                 config.paused = paused;
@@ -1320,6 +1388,21 @@ impl Daemon {
             }
             Command::SetVolume(value) => {
                 config.volume = value.min(100);
+                None
+            }
+            Command::SetBrightness(value) => {
+                if !value.is_finite() {
+                    bail!("Wallpaper brightness must be a finite number.");
+                }
+                let clean = sanitize_brightness(value);
+                config.brightness = clean;
+                if let Some(engine) = &mut self.engine {
+                    for layer in &mut engine.layers {
+                        if let LayerKind::Web(web) = &mut layer.kind {
+                            web.set_brightness(clean);
+                        }
+                    }
+                }
                 None
             }
             Command::SetMuted(value) => {
@@ -1525,9 +1608,11 @@ impl Daemon {
             self.ensure_media();
         }
         let mut replacement_jobs = Vec::new();
+        let mut replacement_resolved = Vec::new();
         let replacement = if rebuild && !config.paused && config.has_selection(&self.display_list) {
             let mut engine = Engine::new(&config, &self.display_list, self.hwnd)?;
             replacement_jobs = engine.take_proxy_jobs();
+            replacement_resolved = engine.take_resolved_proxies();
             Some(engine)
         } else {
             None
@@ -1541,6 +1626,7 @@ impl Daemon {
         }
         self.hotkey_registered |= hotkey_added;
         self.config = config;
+        self.record_resolved_proxies(replacement_resolved);
         if rebuild {
             self.engine = replacement;
             self.retry = None;
@@ -1561,17 +1647,18 @@ impl Daemon {
         Ok(notice)
     }
 
-    fn save_import(
-        &mut self,
-        items: Vec<Wallpaper>,
-        errors: Vec<String>,
-    ) -> Result<Option<String>> {
+    fn save_import(&mut self, outcome: ImportOutcome) -> Result<Option<String>> {
         let mut config = self.config.clone();
-        let mut accepted = Vec::new();
-        for item in items {
-            if library_contains_path(&config.library, item.path.as_deref())
-                || is_duplicate_imported_item(&config.library, &item)
+        for (existing_id, digest) in outcome.backfilled_hashes {
+            if let Some(existing) = config.library.iter_mut().find(|w| w.id == existing_id)
+                && existing.content_hash.is_none()
             {
+                existing.content_hash = Some(digest);
+            }
+        }
+        let mut accepted = Vec::new();
+        for item in outcome.accepted {
+            if library_contains_path(&config.library, item.path.as_deref()) {
                 if let Some(path) = item.path.as_deref() {
                     let _ = storage::delete_managed_wallpaper_path(path, &config.library);
                 }
@@ -1594,19 +1681,19 @@ impl Daemon {
         }
         self.config = config;
         self.reset_rotation_timer();
-        if accepted.is_empty() && !errors.is_empty() {
-            bail!("{}", errors.join("\n"));
+        if accepted.is_empty() && !outcome.errors.is_empty() {
+            bail!("{}", outcome.errors.join("\n"));
         }
         Ok(Some(if accepted.is_empty() {
             "Already in your library".into()
-        } else if errors.is_empty() {
+        } else if outcome.errors.is_empty() {
             format!("Added {} wallpaper(s)", accepted.len())
         } else {
             format!(
                 "Added {} wallpaper(s); {} failed: {}",
                 accepted.len(),
-                errors.len(),
-                errors.join("; ")
+                outcome.errors.len(),
+                outcome.errors.join("; ")
             )
         }))
     }
@@ -1641,6 +1728,8 @@ impl Daemon {
             match Engine::new(&self.config, &self.display_list, self.hwnd) {
                 Ok(mut engine) => {
                     let jobs = engine.take_proxy_jobs();
+                    let resolved = engine.take_resolved_proxies();
+                    self.record_resolved_proxies(resolved);
                     self.engine = Some(engine);
                     self.error = None;
                     self.queue_proxy_jobs(jobs);
@@ -1700,7 +1789,11 @@ fn library_contains_path(library: &[Wallpaper], candidate: Option<&Path>) -> boo
     })
 }
 
-fn is_duplicate_imported_item(existing: &[Wallpaper], candidate: &Wallpaper) -> bool {
+fn find_duplicate_content(
+    library: &mut [Wallpaper],
+    candidate: &mut Wallpaper,
+    backfilled: &mut Vec<(String, String)>,
+) -> bool {
     let Some(cand_path) = candidate.path.as_deref() else {
         return false;
     };
@@ -1714,38 +1807,50 @@ fn is_duplicate_imported_item(existing: &[Wallpaper], candidate: &Wallpaper) -> 
         return false;
     }
     let cand_len = cand_meta.len();
-    let mut cand_hash: Option<String> = None;
+    let cand_is_dir = candidate.kind.web() || candidate.kind == Kind::Hlsl;
 
-    existing.iter().any(|item| {
-        if item.kind != candidate.kind
-            || item.kind.web() && !item.title.eq_ignore_ascii_case(&candidate.title)
-        {
-            return false;
+    for existing in library.iter_mut() {
+        if existing.kind != candidate.kind {
+            continue;
         }
-        let Some(other_path) = item.path.as_deref() else {
-            return false;
+        if existing.kind.web() && !existing.title.eq_ignore_ascii_case(&candidate.title) {
+            continue;
+        }
+        let Some(other_path) = existing.path.as_deref() else {
+            continue;
         };
         let Some(other_name) = other_path.file_name().and_then(|n| n.to_str()) else {
-            return false;
+            continue;
         };
         if !other_name.eq_ignore_ascii_case(cand_name) {
-            return false;
+            continue;
         }
-        let Ok(other_meta) = fs::metadata(other_path) else {
+        if !cand_is_dir {
+            let Ok(other_meta) = fs::metadata(other_path) else {
+                continue;
+            };
+            if !other_meta.is_file() || other_meta.len() != cand_len {
+                continue;
+            }
+        }
+
+        if candidate.content_hash.is_none() {
+            candidate.content_hash = storage::hash_wallpaper_content(candidate).ok();
+        }
+        let Some(cand_digest) = candidate.content_hash.as_deref() else {
             return false;
         };
-        if !other_meta.is_file() || other_meta.len() != cand_len {
-            return false;
+        if existing.content_hash.is_none()
+            && let Ok(digest) = storage::hash_wallpaper_content(existing)
+        {
+            backfilled.push((existing.id.clone(), digest.clone()));
+            existing.content_hash = Some(digest);
         }
-        let digest = cand_hash.get_or_insert_with(|| {
-            nivox_shared::updater::sha256_file_cng(cand_path).unwrap_or_default()
-        });
-        if digest.is_empty() {
-            return false;
+        if existing.content_hash.as_deref() == Some(cand_digest) {
+            return true;
         }
-        nivox_shared::updater::sha256_file_cng(other_path)
-            .is_ok_and(|other_digest| other_digest == *digest)
-    })
+    }
+    false
 }
 
 fn clear_thumbnails(items: &[Wallpaper]) {
@@ -1781,7 +1886,10 @@ fn import_single_to_managed(
 
     let managed = storage::copy_to_managed(source)?;
     match prepare_item_with_id(&managed.entry_path, Some(&managed.id), thumb_dir) {
-        Ok(item) => Ok(item),
+        Ok(mut item) => {
+            item.content_hash = storage::hash_wallpaper_content(&item).ok();
+            Ok(item)
+        }
         Err(error) => {
             let _ = storage::delete_managed_wallpaper_path(&managed.entry_path, &[]);
             Err(error)
@@ -1789,7 +1897,10 @@ fn import_single_to_managed(
     }
 }
 
-fn import_files(paths: Vec<PathBuf>) -> Result<(Vec<Wallpaper>, Vec<String>)> {
+fn import_files_with_dedup(
+    paths: Vec<PathBuf>,
+    mut existing_library: Vec<Wallpaper>,
+) -> Result<ImportOutcome> {
     let paths: Vec<PathBuf> = paths
         .into_iter()
         .filter(|path| !path.as_os_str().is_empty())
@@ -1800,20 +1911,45 @@ fn import_files(paths: Vec<PathBuf>) -> Result<(Vec<Wallpaper>, Vec<String>)> {
     let directory = config_dir()?.join("thumbnails");
     fs::create_dir_all(&directory)?;
     let mut media: Option<std::result::Result<video::MediaRuntime, String>> = None;
-    let mut items = Vec::new();
+    let mut accepted = Vec::new();
+    let mut backfilled_hashes = Vec::new();
     let mut errors = Vec::new();
+    let mut total_imported = 0usize;
     for path in paths {
         match import_single_to_managed(&path, &directory, &mut media)
             .with_context(|| format!("Import {}", path.display()))
         {
-            Ok(item) => items.push(item),
+            Ok(mut item) => {
+                total_imported += 1;
+                if library_contains_path(&existing_library, item.path.as_deref())
+                    || find_duplicate_content(
+                        &mut existing_library,
+                        &mut item,
+                        &mut backfilled_hashes,
+                    )
+                {
+                    if let Some(p) = item.path.as_deref() {
+                        let _ = storage::delete_managed_wallpaper_path(p, &existing_library);
+                    }
+                    if let Some(thumb) = item.thumbnail {
+                        let _ = fs::remove_file(thumb);
+                    }
+                } else {
+                    existing_library.push(item.clone());
+                    accepted.push(item);
+                }
+            }
             Err(error) => errors.push(format!("{error:#}")),
         }
     }
-    if items.is_empty() {
+    if total_imported == 0 {
         bail!("{}", errors.join("\n"));
     }
-    Ok((items, errors))
+    Ok(ImportOutcome {
+        accepted,
+        backfilled_hashes,
+        errors,
+    })
 }
 
 fn locate_default_wallpaper(slug: &str) -> Option<PathBuf> {
@@ -2139,7 +2275,8 @@ fn prepare_item_metadata(
         height: default_h,
         fps: None,
         thumbnail: None,
-        proxy_path: None,
+        proxy_path: Vec::new(),
+        content_hash: None,
     };
     Ok((item, thumbnail, web_thumb))
 }
@@ -2212,8 +2349,32 @@ struct Engine {
     slot: shell::DesktopSlot,
     layers: Vec<Layer>,
     proxy_jobs: Vec<proxy::Job>,
+    resolved_proxies: Vec<(String, PathBuf)>,
     /// Weak-GPU profile: lower proxy ceiling and a 30 FPS cap.
     lite: bool,
+}
+
+fn log_attach_slot_rate_limited(slot_desc: &str, display_count: usize) {
+    static LAST_ATTACH_LOG: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+    let key = format!("{slot_desc}:{display_count}");
+    let now = Instant::now();
+    let lock = LAST_ATTACH_LOG.get_or_init(|| Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        if let Some((prev_key, prev_at)) = guard.as_ref()
+            && prev_key == &key
+            && now.duration_since(*prev_at) < Duration::from_secs(10)
+        {
+            return;
+        }
+        *guard = Some((key, now));
+    }
+    append_log(
+        "daemon.log",
+        "INFO",
+        &format!(
+            "Attaching engine using desktop slot {slot_desc} across {display_count} display(s)"
+        ),
+    );
 }
 
 impl Engine {
@@ -2230,24 +2391,18 @@ impl Engine {
                 ..
             } => "Raised(Fallback)",
         };
-        append_log(
-            "daemon.log",
-            "INFO",
-            &format!(
-                "Attaching engine using desktop slot {slot_desc} across {} display(s)",
-                displays.len()
-            ),
-        );
+        log_attach_slot_rate_limited(slot_desc, displays.len());
         let lite = video::dedicated_vram_mb().is_some_and(|mb| mb < 2048);
         let mut layers = Vec::new();
         let mut proxy_jobs = Vec::new();
+        let mut resolved_proxies = Vec::new();
         let mut shared_gpu: Option<Arc<shader::Gpu>> = None;
         if config.scaling == Scaling::Span {
             let bounds = shell::span(displays).context("No connected display")?;
             let item = config
                 .wallpaper(&config.current)
                 .context("No wallpaper selected")?;
-            let (layer, job) = Self::layer(
+            let (layer, job, resolved) = Self::layer(
                 host,
                 slot,
                 bounds,
@@ -2259,12 +2414,15 @@ impl Engine {
             )?;
             layers.push(layer);
             proxy_jobs.extend(job);
+            if let Some(p) = resolved {
+                resolved_proxies.push((item.id.clone(), p));
+            }
         } else {
             let mut sound = false;
             for display in displays {
                 if let Some(item) = config.wallpaper(config.assigned(&display.id)) {
                     let audio = item.kind.video() && !sound;
-                    let (layer, job) = Self::layer(
+                    let (layer, job, resolved) = Self::layer(
                         host,
                         slot,
                         display.into(),
@@ -2276,6 +2434,9 @@ impl Engine {
                     )?;
                     layers.push(layer);
                     proxy_jobs.extend(job);
+                    if let Some(p) = resolved {
+                        resolved_proxies.push((item.id.clone(), p));
+                    }
                     sound |= audio;
                 }
             }
@@ -2295,6 +2456,7 @@ impl Engine {
             slot,
             layers,
             proxy_jobs,
+            resolved_proxies,
             lite,
         })
     }
@@ -2315,7 +2477,7 @@ impl Engine {
         audio: bool,
         lite: bool,
         shared_gpu: &mut Option<Arc<shader::Gpu>>,
-    ) -> Result<(Layer, Option<proxy::Job>)> {
+    ) -> Result<(Layer, Option<proxy::Job>, Option<PathBuf>)> {
         let raw_source = item.path.as_deref().context(if item.kind.shader() {
             "Wallpaper source file is unavailable"
         } else if item.kind.web() {
@@ -2337,7 +2499,7 @@ impl Engine {
         let window = shell::wallpaper_window(host, bounds)?;
         shell::attach(&window, slot, bounds)?;
 
-        let (kind, proxy_job) = if item.kind.shader() {
+        let (kind, proxy_job, resolved_proxy) = if item.kind.shader() {
             let (desktop_shader, gpu) = shader::DesktopShader::new(
                 shared_gpu.as_ref(),
                 window.0,
@@ -2349,10 +2511,10 @@ impl Engine {
             if shared_gpu.is_none() {
                 *shared_gpu = Some(gpu);
             }
-            (LayerKind::Shader(Box::new(desktop_shader)), None)
+            (LayerKind::Shader(Box::new(desktop_shader)), None, None)
         } else if item.kind.web() {
             let desktop_web = web::DesktopWeb::new(window.0, bounds, &item.id, &source, config)?;
-            (LayerKind::Web(Box::new(desktop_web)), None)
+            (LayerKind::Web(Box::new(desktop_web)), None, None)
         } else {
             // Cap video proxy target to 1920x1080 max (or 1280x720 on weak GPUs).
             let (plan_w, plan_h) = if lite {
@@ -2384,16 +2546,20 @@ impl Engine {
                     audio,
                 )
             };
-            let video = match open(&playback_path) {
+            let (video, used_proxy) = match open(&playback_path) {
                 Err(_) if playback_path != source => {
                     // The cached proxy is unreadable; remove it so it is rebuilt
                     // from the source instead of stalling every retry.
                     let _ = fs::remove_file(&playback_path);
-                    open(&source)?
+                    (open(&source)?, None)
                 }
-                result => result?,
+                result => (result?, (playback_path != source).then_some(playback_path)),
             };
-            (LayerKind::Video(Box::new(video), item.fps), proxy_job)
+            (
+                LayerKind::Video(Box::new(video), item.fps),
+                proxy_job,
+                used_proxy,
+            )
         };
         Ok((
             Layer {
@@ -2404,11 +2570,16 @@ impl Engine {
                 bounds,
             },
             proxy_job,
+            resolved_proxy,
         ))
     }
 
     fn take_proxy_jobs(&mut self) -> Vec<proxy::Job> {
         std::mem::take(&mut self.proxy_jobs)
+    }
+
+    fn take_resolved_proxies(&mut self) -> Vec<(String, PathBuf)> {
+        std::mem::take(&mut self.resolved_proxies)
     }
 
     fn next_frame(&self) -> Instant {
@@ -2531,7 +2702,8 @@ mod tests {
             height: 1080,
             fps: None,
             thumbnail: None,
-            proxy_path: None,
+            proxy_path: Vec::new(),
+            content_hash: None,
         }
     }
 
@@ -2549,7 +2721,7 @@ mod tests {
         fs::write(&file_b, b"identical-video-payload").unwrap();
         fs::write(&diff_file, b"different-video-payload").unwrap();
 
-        let existing = vec![Wallpaper {
+        let mut existing = vec![Wallpaper {
             id: "wall-aaaa".into(),
             title: "cat".into(),
             kind: Kind::Mp4,
@@ -2559,9 +2731,10 @@ mod tests {
             height: 1080,
             fps: Some(30.0),
             thumbnail: None,
-            proxy_path: None,
+            proxy_path: Vec::new(),
+            content_hash: None,
         }];
-        let dup_candidate = Wallpaper {
+        let mut dup_candidate = Wallpaper {
             id: "wall-bbbb".into(),
             title: "cat".into(),
             kind: Kind::Mp4,
@@ -2571,9 +2744,10 @@ mod tests {
             height: 1080,
             fps: Some(30.0),
             thumbnail: None,
-            proxy_path: None,
+            proxy_path: Vec::new(),
+            content_hash: None,
         };
-        let unique_candidate = Wallpaper {
+        let mut unique_candidate = Wallpaper {
             id: "wall-cccc".into(),
             title: "dog".into(),
             kind: Kind::Mp4,
@@ -2583,11 +2757,44 @@ mod tests {
             height: 1080,
             fps: Some(30.0),
             thumbnail: None,
-            proxy_path: None,
+            proxy_path: Vec::new(),
+            content_hash: None,
         };
 
-        assert!(is_duplicate_imported_item(&existing, &dup_candidate));
-        assert!(!is_duplicate_imported_item(&existing, &unique_candidate));
+        let mut backfilled = Vec::new();
+        assert!(find_duplicate_content(
+            &mut existing,
+            &mut dup_candidate,
+            &mut backfilled
+        ));
+        assert_eq!(backfilled.len(), 1);
+        assert!(!find_duplicate_content(
+            &mut existing,
+            &mut unique_candidate,
+            &mut backfilled
+        ));
+
+        // Web wallpapers sharing identical index.html but differing folder assets are NOT false duplicates.
+        let web_dir_a = tmp.path().join("wall-weba");
+        let web_dir_b = tmp.path().join("wall-webb");
+        fs::create_dir_all(&web_dir_a).unwrap();
+        fs::create_dir_all(&web_dir_b).unwrap();
+        fs::write(web_dir_a.join("index.html"), b"<html>same</html>").unwrap();
+        fs::write(web_dir_b.join("index.html"), b"<html>same</html>").unwrap();
+        fs::write(web_dir_a.join("asset.js"), b"v1").unwrap();
+        fs::write(web_dir_b.join("asset.js"), b"v2").unwrap();
+        let mut web_existing = vec![sample_sleepy_cat(
+            "wall-weba",
+            &web_dir_a.join("index.html").to_string_lossy(),
+        )];
+        let mut web_candidate =
+            sample_sleepy_cat("wall-webb", &web_dir_b.join("index.html").to_string_lossy());
+        let mut web_backfill = Vec::new();
+        assert!(!find_duplicate_content(
+            &mut web_existing,
+            &mut web_candidate,
+            &mut web_backfill
+        ));
 
         // Verify proxy_failed map prunes entries matching removed wallpaper ID.
         let mut proxy_failed: HashMap<PathBuf, (String, Instant)> = HashMap::new();

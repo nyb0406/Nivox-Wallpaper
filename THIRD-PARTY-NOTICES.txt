@@ -1,4 +1,4 @@
-Nivox's source code is licensed under MIT (originally forked from M7Wallpaper). This file lists third-party license notices for the Rust dependencies in Cargo.lock and bundled components; it does not relicense those dependencies.
+Nivox's source code is licensed under MIT (originally forked from M7Wallpaper). This file lists third-party license notices for the Windows build dependency subset (221 crates out of the Cargo.lock dependency graph) and bundled components; it does not relicense those dependencies.
 
 Microsoft's DirectX Shader Compiler (DXC) is not bundled with the installer or portable zip. Users who want HLSL shader compilation can provide dxc.exe (with dxcompiler.dll and dxil.dll) via the Windows SDK, PATH, or tools/dxc/.
 
@@ -35,18 +35,18 @@ crossbeam-utils 0.8.23 (MIT OR Apache-2.0): LICENSE-APACHE [4], LICENSE-MIT [25]
 cursor-icon 1.2.0 (MIT OR Apache-2.0 OR Zlib): LICENSE-APACHE [27], LICENSE-MIT [28], LICENSE-ZLIB [29]
 data-url 0.3.2 (MIT OR Apache-2.0): LICENSE-APACHE [4], LICENSE-MIT [30]
 dpi 0.1.2 (Apache-2.0 AND MIT): LICENSE [23], LICENSE-LIBM-MIT [31]
-ecolor 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [3]
-eframe 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [3]
-egui 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [3]
-egui-wgpu 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [3]
-egui-winit 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [3]
-egui_extras 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [3]
-egui_system_font_provider 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [3]
+ecolor 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [150]
+eframe 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [150]
+egui 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [150]
+egui-wgpu 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [150]
+egui-winit 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [150]
+egui_extras 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [150]
+egui_system_font_provider 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [150]
 either 1.19.0 (MIT OR Apache-2.0): LICENSE-APACHE [4], LICENSE-MIT [32]
-emath 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [3]
+emath 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [150]
 enum-map 3.1.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [3]
-epaint 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [3]
-epaint_default_fonts 0.38.0 ((MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0): LICENSE-APACHE [7], LICENSE-MIT [3], fonts/emoji-icon-font-mit-license.txt [145], fonts/Hack-Regular.txt [146], fonts/OFL.txt [147], fonts/UFL.txt [148]
+epaint 0.38.0 (MIT OR Apache-2.0): LICENSE-APACHE [7], LICENSE-MIT [150]
+epaint_default_fonts 0.38.0 ((MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0): LICENSE-APACHE [7], LICENSE-MIT [150], fonts/emoji-icon-font-mit-license.txt [145], fonts/Hack-Regular.txt [146], fonts/OFL.txt [147], fonts/UFL.txt [148]
 equivalent 1.0.3 (Apache-2.0 OR MIT): LICENSE-APACHE [4], LICENSE-MIT [33]
 error-code 3.4.0 (BSL-1.0): LICENSE [34]
 euclid 0.22.14 (MIT OR Apache-2.0): COPYRIGHT [35], LICENSE-APACHE [4], LICENSE-MIT [36]
@@ -8851,6 +8851,27 @@ DEALINGS IN THE SOFTWARE.
 [149]
 Copyright 2021-2023 The AccessKit Authors. All rights reserved.
 Derived from Chromium's accessibility abstraction (Copyright 2018 The Chromium Authors).
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
+OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
+OR OTHER DEALINGS IN THE SOFTWARE.
+
+[150]
+Copyright (c) 2018-2026 Emil Ernerfeldt <emil.ernerfeldt@gmail.com>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

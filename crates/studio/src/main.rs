@@ -648,6 +648,8 @@ enum UpdateEvent {
     },
 }
 
+type PreviewEntry = (Option<(PathBuf, u64, u128)>, Arc<[u8]>);
+
 struct Studio {
     page: Page,
     filter: Filter,
@@ -660,7 +662,7 @@ struct Studio {
     importing: bool,
     notice: Option<(String, bool, Instant)>,
     dialog: Option<Dialog>,
-    previews: HashMap<String, (Option<PathBuf>, Arc<[u8]>)>,
+    previews: HashMap<String, PreviewEntry>,
     live: Option<live_preview::Preview>,
     cursor_preview: cursor_preview::CursorPreview,
     customise_id: Option<String>,
@@ -669,6 +671,7 @@ struct Studio {
     last_web_prop_send: HashMap<(String, String), Instant>,
     last_cursor_send: Option<Instant>,
     last_tint_send: Option<Instant>,
+    last_brightness_send: Option<(Instant, f32)>,
     rot_custom_value: String,
     rot_custom_unit: RotationUnit,
     rot_synced_secs: u64,
@@ -682,6 +685,7 @@ struct Studio {
     started_at: Instant,
     pending_install: Option<(String, PathBuf, String, Instant)>,
     volume: u8,
+    brightness: f32,
     gain: f32,
     speed: f32,
     color: [u8; 3],
@@ -712,6 +716,7 @@ impl Studio {
             selected: config.current.clone(),
             target: String::new(),
             volume: config.volume,
+            brightness: config.brightness,
             gain: config.audio_gain,
             speed: config.shader_speed,
             color: config.shader_color,
@@ -734,6 +739,7 @@ impl Studio {
             last_web_prop_send: HashMap::new(),
             last_cursor_send: None,
             last_tint_send: None,
+            last_brightness_send: None,
             rot_custom_value: "30".into(),
             rot_custom_unit: RotationUnit::Minutes,
             requests,
@@ -867,19 +873,17 @@ impl Studio {
             match reply {
                 Ok(reply) => {
                     let config = &reply.snapshot.config;
-                    if config.library.len() < self.snapshot.config.library.len() {
-                        self.previews.retain(|id, _| {
-                            if config.wallpaper(id).is_some() {
-                                return true;
-                            }
-                            ctx.forget_image(&format!("bytes://nivox-preview-{id}.png"));
-                            false
-                        });
-                        if config.library.is_empty()
-                            && let Some(live) = &mut self.live
-                        {
-                            live.clear();
+                    self.previews.retain(|id, _| {
+                        if config.wallpaper(id).is_some() {
+                            return true;
                         }
+                        ctx.forget_image(&format!("bytes://nivox-preview-{id}.png"));
+                        false
+                    });
+                    if config.library.is_empty()
+                        && let Some(live) = &mut self.live
+                    {
+                        live.clear();
                     }
                     if self
                         .customise_id
@@ -909,6 +913,7 @@ impl Studio {
                     }
                     if !self.connected || !ui_active {
                         self.volume = config.volume;
+                        self.brightness = config.brightness;
                         self.gain = config.audio_gain;
                         self.speed = config.shader_speed;
                         self.color = config.shader_color;
@@ -951,23 +956,35 @@ impl Studio {
     fn preview(&mut self, ui: &Ui, r: Rect, item: &Wallpaper, radius: egui::CornerRadius) {
         ui.painter()
             .rect_filled(r, radius, Color32::from_rgb(28, 22, 47));
+        let thumb_key = item
+            .thumbnail
+            .as_deref()
+            .and_then(validate_thumbnail_path)
+            .and_then(|path| {
+                let meta = fs::metadata(&path).ok()?;
+                if meta.len() > 10 * 1024 * 1024 {
+                    return None;
+                }
+                let modified = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                Some((path, meta.len(), modified))
+            });
         let needs_reload = self
             .previews
             .get(&item.id)
-            .is_none_or(|(cached_thumb, _)| cached_thumb != &item.thumbnail);
+            .is_none_or(|(cached_key, _)| cached_key != &thumb_key);
         if needs_reload {
             ui.ctx()
                 .forget_image(&format!("bytes://nivox-preview-{}.png", item.id));
-            let loaded = item
-                .thumbnail
-                .as_deref()
-                .and_then(validate_thumbnail_path)
-                .filter(|path| fs::metadata(path).is_ok_and(|meta| meta.len() <= 10 * 1024 * 1024))
-                .and_then(|path| fs::read(path).ok())
+            let loaded = thumb_key
+                .as_ref()
+                .and_then(|(path, _, _)| fs::read(path).ok())
                 .map(Arc::<[u8]>::from)
                 .unwrap_or_default();
-            self.previews
-                .insert(item.id.clone(), (item.thumbnail.clone(), loaded));
+            self.previews.insert(item.id.clone(), (thumb_key, loaded));
         }
         let bytes = &self.previews[&item.id].1;
         if !bytes.is_empty() {
